@@ -753,11 +753,25 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           ? (DateTime.tryParse(_c(id).text) ?? DateTime.now())
           : parseDocumentDate(_c(id).text);
     } catch (_) {}
+    var first = DateTime(id == 'cvDob' ? 1900 : 2000);
+    final last = id == 'cvDob' ? DateTime.now() : DateTime(2100, 12, 31);
+    if (id == 'due' && _doc.v('date').isNotEmpty) {
+      try {
+        final issue = parseDocumentDate(_doc.v('date'));
+        if (!issue.isBefore(first) && !issue.isAfter(last)) first = issue;
+      } on FormatException {
+        // The invoice date is validated separately.
+      }
+    }
+    if (initial.isBefore(first)) initial = first;
+    if (DateUtils.dateOnly(initial).isAfter(DateUtils.dateOnly(last))) {
+      initial = last;
+    }
     final d = await showDatePicker(
       context: context,
       initialDate: initial,
-      firstDate: DateTime(id == 'cvDob' ? 1900 : 2000),
-      lastDate: id == 'cvDob' ? DateTime.now() : DateTime(2100, 12, 31),
+      firstDate: first,
+      lastDate: last,
     );
     if (d == null || !_active) return;
     final value =
@@ -1022,61 +1036,106 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     }
   }
 
-  Widget _field(GuidedField field) {
+  Widget _field(GuidedField field, {bool showLabel = true}) {
     final date = ['start', 'end', 'date', 'due', 'cvDob'].contains(field.id);
+    final label = field.required
+        ? '${context.tr(field.label)} *'
+        : _doc.type == 'CV / Resume' && ['city', 'country'].contains(field.id)
+        ? context.tr(field.label)
+        : '${context.tr(field.label)} · ${context.tr('Optional')}';
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: TextFormField(
-        key: ValueKey('guided-${field.id}'),
-        controller: _c(field.id),
-        enabled: !_busy,
-        readOnly: date,
-        onTap: date ? () => _date(field.id) : null,
-        minLines: field.multiline ? 3 : 1,
-        maxLines: field.multiline ? 5 : 1,
-        maxLength: field.max,
-        keyboardType: switch (field.id) {
-          'email' => TextInputType.emailAddress,
-          'phone' => TextInputType.phone,
-          'linkedin' || 'portfolio' => TextInputType.url,
-          _ => field.multiline ? TextInputType.multiline : TextInputType.text,
-        },
-        decoration: InputDecoration(
-          labelText: field.required
-              ? '${context.tr(field.label)} *'
-              : _doc.type == 'CV / Resume' &&
-                    ['city', 'country'].contains(field.id)
-              ? context.tr(field.label)
-              : '${context.tr(field.label)} · ${context.tr('Optional')}',
-          hintText: context.tr(field.hint),
-          counterText: _doc.type == 'CV / Resume' && !field.multiline
-              ? ''
-              : null,
-          prefixIcon: _doc.type == 'CV / Resume'
-              ? switch (field.id) {
-                  'name' => const Icon(Icons.person_outline),
-                  'email' => const Icon(Icons.mail_outline),
-                  'phone' => const Icon(Icons.phone_outlined),
-                  'linkedin' || 'portfolio' => const Icon(Icons.link),
-                  _ => null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (showLabel) ...[
+            Text(label, style: Theme.of(context).textTheme.labelLarge),
+            const SizedBox(height: 6),
+          ],
+          Semantics(
+            label: context.tr(field.label),
+            child: TextFormField(
+              key: ValueKey('guided-${field.id}'),
+              controller: _c(field.id),
+              enabled: !_busy,
+              readOnly: date,
+              onTap: date ? () => _date(field.id) : null,
+              minLines: field.multiline ? 3 : 1,
+              maxLines: field.multiline ? 5 : 1,
+              maxLength: field.max,
+              keyboardType: switch (field.id) {
+                'email' => TextInputType.emailAddress,
+                'phone' => TextInputType.phone,
+                'linkedin' || 'portfolio' => TextInputType.url,
+                _ =>
+                  field.multiline
+                      ? TextInputType.multiline
+                      : TextInputType.text,
+              },
+              decoration: InputDecoration(
+                hintText: context.tr(field.hint),
+                hintMaxLines: field.multiline ? 3 : 1,
+                counterText: field.multiline && !date ? null : '',
+                errorMaxLines: 3,
+                prefixIcon: _doc.type == 'CV / Resume'
+                    ? switch (field.id) {
+                        'name' => const Icon(Icons.person_outline),
+                        'email' => const Icon(Icons.mail_outline),
+                        'phone' => const Icon(Icons.phone_outlined),
+                        'linkedin' || 'portfolio' => const Icon(Icons.link),
+                        _ => null,
+                      }
+                    : null,
+                border: const OutlineInputBorder(),
+                suffixIcon: field.id == 'due' && _doc.v('due').isNotEmpty
+                    ? IconButton(
+                        tooltip: context.tr('Clear due date'),
+                        onPressed: _busy
+                            ? null
+                            : () {
+                                _c('due').clear();
+                                _set('due', '');
+                              },
+                        icon: const Icon(Icons.clear),
+                      )
+                    : date
+                    ? const Icon(Icons.calendar_month)
+                    : IconButton(
+                        tooltip: context.tr('Say your details'),
+                        onPressed: _busy
+                            ? null
+                            : () => _voice(field.id, field.max),
+                        icon: const Icon(Icons.mic_none),
+                      ),
+              ),
+              onChanged: (v) => _set(field.id, v),
+              validator: (value) {
+                final text = (value ?? '').trim();
+                if (field.required && text.isEmpty) {
+                  return context.tr('This field is required.');
                 }
-              : null,
-          alignLabelWithHint: true,
-          border: const OutlineInputBorder(),
-          suffixIcon: date
-              ? const Icon(Icons.calendar_month)
-              : IconButton(
-                  tooltip: context.tr('Say your details'),
-                  onPressed: _busy ? null : () => _voice(field.id, field.max),
-                  icon: const Icon(Icons.mic_none),
-                ),
-        ),
-        onChanged: (v) => _set(field.id, v),
-        validator: (value) => field.required && (value ?? '').trim().isEmpty
-            ? context.tr('This field is required.')
-            : ((value ?? '').length > field.max
-                  ? context.tr('Shorten this field.')
-                  : null),
+                if (text.length > field.max) {
+                  return context.tr('Shorten this field.');
+                }
+                if (field.id == 'due' &&
+                    text.isNotEmpty &&
+                    _doc.v('date').isNotEmpty) {
+                  try {
+                    if (parseDocumentDate(text)
+                        .isBefore(parseDocumentDate(_doc.v('date')))) {
+                      return context.tr(
+                        'The due date must be on or after the invoice date.',
+                      );
+                    }
+                  } on FormatException {
+                    return context.tr('Choose a valid date.');
+                  }
+                }
+                return null;
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1382,7 +1441,8 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         key: ValueKey('optional-${field.id}'),
         initiallyExpanded: _doc.v(field.id).isNotEmpty,
         title: Text('${context.tr(field.label)} · ${context.tr('Optional')}'),
-        children: [_field(field)],
+        childrenPadding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+        children: [_field(field, showLabel: false)],
       );
     }
     return _field(field);
@@ -3631,10 +3691,11 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                           ),
                         );
                       } catch (_) {
-                        if (_active)
+                        if (_active) {
                           setState(
                             () => _notice = 'Unable to open PDF preview.',
                           );
+                        }
                       } finally {
                         if (mounted) setState(() => _busy = false);
                       }

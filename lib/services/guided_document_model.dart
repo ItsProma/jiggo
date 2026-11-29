@@ -434,9 +434,6 @@ class GuidedDocument {
       GuidedField('date', 'Letter date', 'Optional: YYYY-MM-DD', step: 1),
     ],
     'Invoice' => const [
-      GuidedField('sellerAddress', 'Business address', 'Optional', step: 0),
-      GuidedField('buyerAddress', 'Customer address', 'Optional', step: 0),
-      GuidedField('due', 'Due date', 'Optional', step: 0),
       GuidedField(
         'paymentInstructions',
         'Payment instructions',
@@ -449,6 +446,7 @@ class GuidedDocument {
         'Who is issuing this invoice?',
         required: true,
       ),
+      GuidedField('sellerAddress', 'Business address', 'Optional', step: 0),
       GuidedField(
         'sellerContact',
         'Seller contact',
@@ -461,8 +459,10 @@ class GuidedDocument {
         'Who is this invoice for?',
         required: true,
       ),
+      GuidedField('buyerAddress', 'Customer address', 'Optional', step: 0),
       GuidedField('number', 'Invoice number', 'Optional: your own reference'),
       GuidedField('date', 'Invoice date', 'YYYY-MM-DD', required: true),
+      GuidedField('due', 'Due date', 'On or after the invoice date', max: 10),
       GuidedField(
         'notes',
         'Notes',
