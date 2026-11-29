@@ -29,11 +29,13 @@ const educationChoices = [
 List<DocumentSelection> documentSelections(GuidedDocument d) =>
     switch (d.type) {
       'CV / Resume' => const [
-        DocumentSelection('mode', 'Which describes you?', [
-          'Student',
-          'First job',
-          'Experienced',
-        ], required: true),
+        DocumentSelection(
+          'mode',
+          'Career status',
+          ['Student', 'First job', 'Experienced'],
+          step: 1,
+          required: true,
+        ),
         DocumentSelection(
           'noExperience',
           'Do you have work experience?',
@@ -51,6 +53,11 @@ List<DocumentSelection> documentSelections(GuidedDocument d) =>
             'Microsoft Excel',
             'Communication',
             'Computer basics',
+            'Microsoft Office',
+            'Leadership',
+            'Problem solving',
+            'Web development',
+            'Python',
             'Other',
           ],
           step: 2,
@@ -72,6 +79,10 @@ List<DocumentSelection> documentSelections(GuidedDocument d) =>
           'Customer service',
           'Other',
         ], required: true),
+        DocumentSelection('jobExperienceMode', 'Experience', [
+          'No experience',
+          'Experienced',
+        ], step: 1),
         DocumentSelection(
           'qualification',
           'Highest qualification',
@@ -89,6 +100,12 @@ List<DocumentSelection> documentSelections(GuidedDocument d) =>
         ], step: 1),
       ],
       'Leave Application' => [
+        const DocumentSelection('leaveType', 'Leave type', [
+          'Sick leave',
+          'Annual leave',
+          'Family leave',
+          'Other',
+        ]),
         const DocumentSelection('context', 'Where do you need leave?', [
           'School',
           'College',
@@ -118,6 +135,28 @@ List<DocumentSelection> documentSelections(GuidedDocument d) =>
         ),
       ],
       'Formal Letter' => const [
+        DocumentSelection('letterCategory', 'Letter category', [
+          'Official',
+          'Business',
+          'Personal',
+          'Application',
+          'Other',
+        ], step: 1),
+        DocumentSelection('letterTone', 'Tone', [
+          'Formal',
+          'Professional',
+          'Simple',
+        ], step: 1),
+        DocumentSelection('letterLength', 'Length', [
+          'Short',
+          'Medium',
+          'Long',
+        ], step: 1),
+        DocumentSelection('writingStyle', 'Writing style', [
+          'Formal',
+          'Business',
+          'Friendly',
+        ], step: 2),
         DocumentSelection('purpose', 'Letter type', [
           'Request',
           'Complaint',
@@ -154,12 +193,26 @@ List<DocumentSelection> documentSelections(GuidedDocument d) =>
           'SEK',
           'GBP',
         ], required: true),
-        DocumentSelection('status', 'Payment status', [
-          'Unpaid',
-          'Paid',
-        ], required: true),
+        DocumentSelection(
+          'status',
+          'Payment status',
+          ['Unpaid', 'Paid'],
+          step: 2,
+          required: true,
+        ),
       ],
       _ => const [
+        DocumentSelection('academicLevel', 'Academic level', [
+          'School',
+          'College',
+          'University',
+        ]),
+        DocumentSelection('citationStyle', 'Citation style', [
+          'APA',
+          'MLA',
+          'Harvard',
+          'IEEE',
+        ], step: 1),
         DocumentSelection('level', 'Class or course', [
           'Primary school',
           'Secondary school',
@@ -249,6 +302,7 @@ void applyDocumentSelection(
       if (item != 'Other')
         ([
               'mode',
+              'jobExperienceMode',
               'noExperience',
               'context',
               'purpose',

@@ -21,14 +21,14 @@ void main() {
       await boot(t, doc.type, store);
       await t.tap(find.byType(BackButton));
       await t.pumpAndSettle();
-      expect(find.text('Finish your CV'), findsOneWidget);
+      expect(find.text('Skills & Extras'), findsOneWidget);
       expect(find.byType(GuidedDocumentScreen), findsOneWidget);
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
-      expect(find.text('More details'), findsOneWidget);
+      expect(find.text('Education & Experience'), findsOneWidget);
       await t.tap(find.byType(BackButton));
       await t.pumpAndSettle();
-      expect(find.text('Basic details'), findsOneWidget);
+      expect(find.text('Personal information'), findsOneWidget);
       final saved = GuidedDocument.decode(
         doc.type,
         await store.read('A', doc.type),

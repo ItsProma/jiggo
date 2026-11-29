@@ -55,7 +55,7 @@ class _EducationDetailsDialogState extends State<EducationDetailsDialog> {
     final storedYear = int.tryParse(row['year'] ?? '');
     if (storedYear != null &&
         storedYear >= 1950 &&
-        storedYear <= DateTime.now().year) {
+        storedYear <= DateTime.now().year + 6) {
       year = storedYear;
     }
   }
@@ -138,10 +138,10 @@ class _EducationDetailsDialogState extends State<EducationDetailsDialog> {
             initialValue: year,
             isExpanded: true,
             decoration: InputDecoration(
-              labelText: context.tr('Passing year (optional)'),
+              labelText: context.tr('Passing / expected year (optional)'),
             ),
             items: [
-              for (var y = DateTime.now().year; y >= 1950; y--)
+              for (var y = DateTime.now().year + 6; y >= 1950; y--)
                 DropdownMenuItem(value: y, child: Text('$y')),
             ],
             onChanged: (y) => setState(() => year = y),

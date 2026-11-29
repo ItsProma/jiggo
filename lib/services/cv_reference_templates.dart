@@ -13,6 +13,10 @@ const cvPalette = {
   'Teal': 0xff2f7085,
   'Navy': 0xff243b63,
   'Charcoal': 0xff37474f,
+  'Blue': 0xff2864b5,
+  'Green': 0xff247f74,
+  'Burgundy': 0xff894868,
+  'Purple': 0xff6042d5,
 };
 
 class CvTemplateBlock {
@@ -472,7 +476,9 @@ class CvReferencePdf {
     required String design,
     Uint8List? photo,
   }) async {
-    if(!referenceCvDesigns.contains(design))throw const FormatException('cv-design');
+    if (!referenceCvDesigns.contains(design)) {
+      throw const FormatException('cv-design');
+    }
     final sidebar = design == 'Modern Sidebar';
     final data = CvTemplateData.parse(content, sidebar: sidebar);
     Future<List<List<CvTemplateBlock>>> column(

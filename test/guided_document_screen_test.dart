@@ -330,7 +330,7 @@ void main() {
       await enter(t, 'skills', 'Design');
       await next(t);
       expect(gateway.calls, 0);
-      expect(find.text('Preview'), findsOneWidget);
+      expect(find.text('Design & Preview'), findsOneWidget);
       await enter(t, 'title', 'My resume');
       await tap(t, find.byKey(const ValueKey('guided-save-library')));
       expect(saver.calls, 1);

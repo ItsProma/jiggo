@@ -50,19 +50,27 @@ class PdfExportService {
     required String title,
     required String content,
     bool modern = false,
+    bool cvMinimal = false,
+    bool cvAts = false,
+    Uint8List? logo,
+    String fontFamily = 'JiggoSans',
   }) async {
     final isBanglaDocument = _containsBangla('$title\n$content');
 
     if (isBanglaDocument) {
       final pages = await BanglaPdfPaginator.renderPages(
-        content: '# $title\n\n$content',
+        content: cvMinimal || cvAts ? content : '# $title\n\n$content',
         modern: modern,
+        fontFamily: fontFamily,
       );
 
       final banglaPdf = pw.Document();
 
-      for (final pageBytes in pages) {
-        final pageImage = pw.MemoryImage(pageBytes);
+      for (var index = 0; index < pages.length; index++) {
+        final pageImage = pw.MemoryImage(pages[index]);
+        final pageLogo = index == 0 && logo != null
+            ? pw.MemoryImage(logo)
+            : null;
 
         banglaPdf.addPage(
           pw.Page(
@@ -70,7 +78,20 @@ class PdfExportService {
             margin: pw.EdgeInsets.zero,
             build: (context) => pw.FullPage(
               ignoreMargins: true,
-              child: pw.Image(pageImage, fit: pw.BoxFit.fill),
+              child: pageLogo == null
+                  ? pw.Image(pageImage, fit: pw.BoxFit.fill)
+                  : pw.Column(
+                      crossAxisAlignment: pw.CrossAxisAlignment.start,
+                      children: [
+                        pw.Padding(
+                          padding: const pw.EdgeInsets.only(left: 36, top: 16),
+                          child: pw.Image(pageLogo, width: 96, height: 42),
+                        ),
+                        pw.Expanded(
+                          child: pw.Image(pageImage, fit: pw.BoxFit.contain),
+                        ),
+                      ],
+                    ),
             ),
           ),
         );
@@ -86,7 +107,9 @@ class PdfExportService {
       'assets/fonts/NotoSansBengali-Regular.ttf',
     );
 
-    final englishFont = pw.Font.ttf(englishFontData);
+    final englishFont = fontFamily == 'serif'
+        ? pw.Font.times()
+        : pw.Font.ttf(englishFontData);
     final banglaFont = pw.Font.ttf(banglaFontData);
 
     final theme = pw.ThemeData.withFont(
@@ -109,7 +132,9 @@ class PdfExportService {
 
       if (text.isEmpty) continue;
 
-      if (RegExp(r'^h[1-6]$').hasMatch(tag) &&
+      if (!cvMinimal &&
+          !cvAts &&
+          RegExp(r'^h[1-6]$').hasMatch(tag) &&
           text.toLowerCase() == title.trim().toLowerCase()) {
         continue;
       }
@@ -123,20 +148,54 @@ class PdfExportService {
             child: pw.Text(
               text,
               style: pw.TextStyle(
-                fontSize: level <= 2 ? 17 : 14,
+                fontSize: cvMinimal
+                    ? (level == 1 ? 23 : 13)
+                    : cvAts
+                    ? (level == 1 ? 19 : 14)
+                    : (level <= 2 ? 17 : 14),
                 color: modern ? PdfColor.fromHex('#4355C8') : PdfColors.black,
                 fontWeight: pw.FontWeight.bold,
               ),
             ),
           ),
         );
-      } else if (tag=='table') {
-        final rows=<List<String>>[];
-        void visit(md.Node n){if(n is md.Element){if(n.tag=='tr'){rows.add([for(final c in n.children??<md.Node>[])if(c is md.Element&&(c.tag=='th'||c.tag=='td'))c.textContent]);}else{for(final c in n.children??<md.Node>[]) {
-          visit(c);
-        }}}}
+      } else if (tag == 'table') {
+        final rows = <List<String>>[];
+        void visit(md.Node n) {
+          if (n is md.Element) {
+            if (n.tag == 'tr') {
+              rows.add([
+                for (final c in n.children ?? <md.Node>[])
+                  if (c is md.Element && (c.tag == 'th' || c.tag == 'td'))
+                    c.textContent,
+              ]);
+            } else {
+              for (final c in n.children ?? <md.Node>[]) {
+                visit(c);
+              }
+            }
+          }
+        }
+
         visit(node);
-        if(rows.isNotEmpty)widgets.add(pw.TableHelper.fromTextArray(headers:rows.first,data:rows.skip(1).toList(),headerStyle:pw.TextStyle(fontSize:9,fontWeight:pw.FontWeight.bold),cellStyle:const pw.TextStyle(fontSize:9),headerDecoration:const pw.BoxDecoration(color:PdfColors.grey200),border:pw.TableBorder.all(width:.5),cellPadding:const pw.EdgeInsets.all(5)));
+        if (rows.isNotEmpty) {
+          widgets.add(
+            pw.TableHelper.fromTextArray(
+              headers: rows.first,
+              data: rows.skip(1).toList(),
+              headerStyle: pw.TextStyle(
+                fontSize: 9,
+                fontWeight: pw.FontWeight.bold,
+              ),
+              cellStyle: const pw.TextStyle(fontSize: 9),
+              headerDecoration: const pw.BoxDecoration(
+                color: PdfColors.grey200,
+              ),
+              border: pw.TableBorder.all(width: .5),
+              cellPadding: const pw.EdgeInsets.all(5),
+            ),
+          );
+        }
       } else if (tag == 'p') {
         widgets.add(
           pw.Padding(
@@ -184,20 +243,26 @@ class PdfExportService {
     pdf.addPage(
       pw.MultiPage(
         pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(36),
+        margin: pw.EdgeInsets.all(cvMinimal ? 48 : 36),
         theme: theme,
         build: (context) => [
-          pw.Text(
-            title,
-            style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold),
-          ),
+          if (logo != null)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(bottom: 12),
+              child: pw.Image(pw.MemoryImage(logo), width: 96, height: 42),
+            ),
+          if (!cvMinimal && !cvAts)
+            pw.Text(
+              title,
+              style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold),
+            ),
           if (modern)
             pw.Container(
               height: 3,
               color: PdfColor.fromHex('#4355C8'),
               margin: const pw.EdgeInsets.only(top: 10),
             ),
-          pw.SizedBox(height: 20),
+          if (!cvMinimal && !cvAts) pw.SizedBox(height: 20),
           ...widgets,
         ],
       ),

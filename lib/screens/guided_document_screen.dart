@@ -1,3 +1,8 @@
+import 'package:printing/printing.dart';
+
+import '../services/docx_codec.dart';
+import '../services/docx_files.dart' show DeviceDocxFiles, docxFilename;
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -15,6 +20,8 @@ import '../services/guided_document_model.dart';
 import '../services/document_details.dart';
 import '../services/document_selections.dart';
 import '../services/cv_education.dart';
+import '../services/cv_experience.dart';
+import '../services/cv_projects.dart';
 import '../services/cv_photo.dart';
 import '../services/bd_cv_pdf.dart';
 import '../services/cv_reference_templates.dart';
@@ -31,6 +38,8 @@ import '../services/local_file_model.dart';
 import '../widgets/document_voice_dialog.dart';
 import '../widgets/ai_report_button.dart';
 import '../widgets/education_details_dialog.dart';
+import '../widgets/cv_experience_dialog.dart';
+import '../widgets/cv_project_dialog.dart';
 
 class GuidedDocumentScreen extends StatefulWidget {
   final String documentType;
@@ -79,6 +88,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       _loadError = false,
       _waitingForUser = false;
   String? _notice;
+  String? _cvReviewText;
   int? _remaining;
   String? _detailsInput;
   Map<String, dynamic>? _detailsResponse;
@@ -183,10 +193,18 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           .timeout(const Duration(seconds: 5));
       if (!mounted || !_active) return;
       _doc = GuidedDocument.decode(widget.documentType, raw);
-      if (raw == null) _doc.language = _uiLanguage;
+      if (raw == null) {
+        _doc.language = _uiLanguage;
+        if (_doc.type == 'Leave Application' && widget.ownerId == null) {
+          final name = FirebaseAuth.instance.currentUser?.displayName?.trim();
+          if (name != null && name.isNotEmpty && name.length <= 120) {
+            _doc.values['name'] = name;
+          }
+        }
+      }
       prepareDocumentSelections(_doc, fresh: raw == null);
       if (_doc.type == 'CV / Resume' && _doc.v('_bdLayout') != 'yes') {
-        _doc.design = 'BD Traditional';
+        if (raw == null) _doc.design = 'Modern Sidebar';
         _doc.values['_bdLayout'] = 'yes';
       }
       if (_doc.values['_entry'] == null &&
@@ -245,8 +263,14 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       for (final key in ['_customers', '_products'])
         if (_doc.values.containsKey(key)) key: _doc.values[key]!,
     };
+    _keepDraft = true;
+    _returnToReviewFrom = null;
     _doc = GuidedDocument(widget.documentType)..language = _uiLanguage;
     prepareDocumentSelections(_doc, fresh: true);
+    if (_doc.type == 'CV / Resume') {
+      _doc.design = 'Modern Sidebar';
+      _doc.values['_bdLayout'] = 'yes';
+    }
     _doc.values.addAll(catalogue);
     _form = GlobalKey<FormState>();
     _remaining = null;
@@ -275,16 +299,31 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     _preview.clear();
     _pdf = null;
     _doc.aiGenerated = false;
+    _cvReviewText = null;
+    if (_doc.type == 'CV / Resume' && _doc.v('_cvSummaryGenerated') == 'yes') {
+      _doc.values.remove('cvSummary');
+      _doc.values.remove('_cvSummaryGenerated');
+      _fields['cvSummary']?.clear();
+    }
     _schedule();
     setState(() => _notice = null);
   }
 
   void _set(String id, String value) {
+    if (id == 'cvSummary' && _doc.type == 'CV / Resume' && _doc.step == 3) {
+      _updateCvSummary(value);
+      return;
+    }
     _doc.values[id] = value;
+    if (_doc.type == 'Leave Application' &&
+        (id == 'start' || id == 'end') &&
+        _doc.v('start') != _doc.v('end')) {
+      _doc.values.remove('_halfDay');
+    }
     if (id == 'mode') {
       _doc.values['noExperience'] = value == 'Experienced' ? 'no' : 'yes';
     }
-    if (id == 'title' || id == '_input') {
+    if (id == 'title' || id == '_input' || id == 'signature') {
       _pdf = null;
       _schedule();
       setState(() {});
@@ -299,7 +338,9 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
   }
 
   void _persist() {
-    if (!mounted || !_active || _loadError || _loading) return;
+    if (!mounted || !_active || _loadError || _loading || !_keepDraft) {
+      return;
+    }
     _doc.preview = _preview.text;
     final raw = jsonEncode(_doc.toJson());
     if (raw == _lastSnapshot) return;
@@ -338,6 +379,23 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     super.dispose();
   }
 
+  int? _returnToReviewFrom;
+  bool _keepDraft = true;
+  bool get _isWritingDocument =>
+      _doc.type != 'Invoice' && _doc.type != 'CV / Resume';
+  bool get _isWordDocument =>
+      ['Formal Letter', 'Assignment'].contains(_doc.type);
+
+  void _editReviewStep(int step) {
+    setState(() {
+      _returnToReviewFrom = step;
+      _doc.step = step;
+      _form = GlobalKey<FormState>();
+      _notice = null;
+    });
+    _top();
+  }
+
   Future<void> _next() async {
     FocusManager.instance.primaryFocus?.unfocus();
     if (_busy) return;
@@ -350,8 +408,11 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       return;
     }
     if (_doc.step < 2) {
+      final returnToReview = _returnToReviewFrom != null;
+      _returnToReviewFrom = null;
       setState(() {
-        _doc.step++;
+        _doc.step = returnToReview ? 2 : _doc.step + 1;
+        _form = GlobalKey<FormState>();
         _notice = null;
         if (_doc.type == 'Assignment' &&
             _doc.step == 2 &&
@@ -372,12 +433,21 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       setState(() => _notice = selectionValidation(_doc) ?? _doc.validation());
       return;
     }
-    if (_doc.preview.isNotEmpty) {
+    if (_doc.preview.isNotEmpty && _doc.type != 'CV / Resume') {
       setState(() => _doc.step = 3);
       _top();
       return;
     }
-    if (['CV / Resume', 'Invoice'].contains(_doc.type)) {
+    if (_doc.type == 'CV / Resume') {
+      _preview.text = _doc.preview.isNotEmpty
+          ? _doc.preview
+          : _doc.localContent;
+      setState(() => _doc.step = 3);
+      _top();
+      _persist();
+      return;
+    }
+    if (_doc.type == 'Invoice') {
       _preview.text = _doc.localContent;
       setState(() => _doc.step = 3);
       _top();
@@ -419,7 +489,6 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         _remaining = (data['remainingToday'] as num?)?.toInt();
       });
       _top();
-      _persist();
     } on FirebaseFunctionsException catch (e) {
       if (_active) {
         setState(
@@ -445,6 +514,188 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           _waitingForUser = false;
         });
       }
+    }
+  }
+
+  void _updateCvSummary(String value, {bool generated = false}) {
+    final original = _doc.localContent;
+    _doc.values['cvSummary'] = value;
+    if (generated) {
+      _doc.values['_cvSummaryGenerated'] = 'yes';
+    } else {
+      _doc.values.remove('_cvSummaryGenerated');
+    }
+    final updated = _doc.localContent;
+    if (_preview.text == original || _preview.text.isEmpty) {
+      _preview.text = updated;
+    } else if (original != updated) {
+      final heading = _doc.label('Professional Summary', 'পেশাগত পরিচিতি');
+      final section = RegExp(
+        '^## ${RegExp.escape(heading)}'
+        r'[ \t]*\n[\s\S]*?(?=^## |(?![\s\S]))',
+        multiLine: true,
+      );
+      final replacement = section.stringMatch(updated)?.trim();
+      final current = _preview.text;
+      final match = section.firstMatch(current);
+      if (match != null) {
+        _preview.text = current
+            .replaceRange(
+              match.start,
+              match.end,
+              replacement == null ? '' : '$replacement\n\n',
+            )
+            .trimRight();
+      } else if (replacement != null) {
+        final firstSection = RegExp(
+          r'^## ',
+          multiLine: true,
+        ).firstMatch(current);
+        final offset = firstSection?.start ?? current.length;
+        _preview.text = current
+            .replaceRange(offset, offset, '\n\n$replacement\n\n')
+            .trimRight();
+      }
+    }
+    _doc.preview = _preview.text;
+    _cvReviewText = null;
+    _pdf = null;
+    _schedule();
+    setState(() {});
+  }
+
+  Future<void> _generateCvSummary() async {
+    if (_busy || !_active || _doc.type != 'CV / Resume') return;
+    final hasProjects = _doc.v('projects').startsWith(cvProjectsPrefix)
+        ? readCvProjects(_doc.v('projects')).isNotEmpty
+        : _doc.v('projects').isNotEmpty;
+    final hasCareerFacts =
+        _doc.education.any((s) => s.trim().isNotEmpty) ||
+        (_doc.v('noExperience') != 'yes' &&
+            _doc.experience.any((s) => s.trim().isNotEmpty)) ||
+        _doc.v('skills').isNotEmpty ||
+        hasProjects ||
+        _doc.v('role').isNotEmpty ||
+        _doc.v('cvCertificates').isNotEmpty ||
+        _doc.v('cvTraining').isNotEmpty ||
+        _doc.v('cvVolunteer').isNotEmpty;
+    if (!hasCareerFacts && _doc.v('cvSummary').isEmpty) {
+      setState(
+        () => _notice = 'Add education, skills, projects or experience to create a summary.',
+      );
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _notice = null;
+      _cvReviewText = null;
+    });
+    _doc.values['_cvSummaryOnly'] = 'yes';
+    try {
+      if (widget.gateway == null &&
+          !await AiEligibilityService.ensure(context)) {
+        return;
+      }
+      if (!mounted || !_active) return;
+      final data =
+          await (widget.gateway ?? FirebaseGuidedDocumentGateway(_owner!))
+              .generate(_doc);
+      if (!mounted || !_active) return;
+      final text = data['document'];
+      if (text is! String || text.trim().isEmpty || text.length > 1500) {
+        throw const FormatException('cv-summary');
+      }
+      final summary = text
+          .trim()
+          .replaceFirst(
+            RegExp(r'^#{1,3}\s*Professional Summary\s*', caseSensitive: false),
+            '',
+          )
+          .trim();
+      if (summary.isEmpty || summary.length > 700) {
+        throw const FormatException('cv-summary');
+      }
+      _updateCvSummary(summary, generated: true);
+      _fields['cvSummary']?.text = summary;
+      _doc.aiGenerated = true;
+      setState(() {
+        _remaining = (data['remainingToday'] as num?)?.toInt();
+      });
+    } on FirebaseFunctionsException catch (e) {
+      if (_active) {
+        setState(
+          () => _notice =
+              aiSafetyMessage(e.details) ??
+              (e.code == 'resource-exhausted'
+                  ? aiLimitMessage(e.details)
+                  : 'AI summary could not be created. You can write it yourself or try again.'),
+        );
+      }
+    } catch (_) {
+      if (_active) {
+        setState(
+          () => _notice = 'AI summary could not be created. You can write it yourself or try again.',
+        );
+      }
+    } finally {
+      _doc.values.remove('_cvSummaryOnly');
+      if (mounted) {
+        _persist();
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _reviewCv() async {
+    if (_busy || !_active || _doc.type != 'CV / Resume') return;
+    if (_preview.text.trim().isEmpty) {
+      setState(
+        () => _notice = 'Preview your CV before asking AI to review it.',
+      );
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _notice = null;
+    });
+    _doc.values['_cvReviewOnly'] = 'yes';
+    try {
+      if (widget.gateway == null &&
+          !await AiEligibilityService.ensure(context)) {
+        return;
+      }
+      if (!mounted || !_active) return;
+      final data =
+          await (widget.gateway ?? FirebaseGuidedDocumentGateway(_owner!))
+              .generate(_doc);
+      if (!mounted || !_active) return;
+      final text = data['document'];
+      if (text is! String || text.trim().isEmpty || text.length > 5000) {
+        throw const FormatException('cv-review');
+      }
+      setState(() {
+        _cvReviewText = text.trim();
+        _remaining = (data['remainingToday'] as num?)?.toInt();
+      });
+    } on FirebaseFunctionsException catch (e) {
+      if (_active) {
+        setState(
+          () => _notice =
+              aiSafetyMessage(e.details) ??
+              (e.code == 'resource-exhausted'
+                  ? aiLimitMessage(e.details)
+                  : 'AI review could not be created. Try again later.'),
+        );
+      }
+    } catch (_) {
+      if (_active) {
+        setState(
+          () => _notice = 'AI review could not be created. Try again later.',
+        );
+      }
+    } finally {
+      _doc.values.remove('_cvReviewOnly');
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -561,13 +812,12 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         'name': cv.v('name'),
         'email': cv.v('email'),
         'phone': cv.v('phone'),
-        'qualification': [
-          ...cv.education.map(cvEducationSummary),
-          cv.v('skills'),
-        ].where((s) => s.isNotEmpty).join('\n'),
+        'qualification': cv.education.map(cvEducationSummary).join('\n'),
+        'jobSkills': cv.v('skills'),
+        'jobSummary': cv.v('cvSummary'),
         'experience': cv.v('noExperience') == 'yes'
             ? ''
-            : cv.experience.join('\n'),
+            : cv.experience.map(cvExperienceSummary).join('\n'),
       }.entries) {
         final limit = _doc.fields.where((f) => f.id == entry.key).first.max;
         if (entry.value.length > limit) continue;
@@ -702,12 +952,32 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                             ? null
                             : base64Decode(_doc.cvPhoto),
                       )
-                    : (widget.pdfBuilder ?? PdfExportService.buildDocument)(
+                    : widget.pdfBuilder != null
+                    ? widget.pdfBuilder!(
                         title: _doc.title,
-                        content: _preview.text,
+                        content: _documentOutput,
                         modern:
                             _doc.type == 'CV / Resume' &&
                             _doc.design == 'Modern',
+                      )
+                    : PdfExportService.buildDocument(
+                        title: _doc.title,
+                        logo: _documentLogo,
+                        content: _documentOutput,
+                        modern:
+                            _doc.type == 'CV / Resume' &&
+                            _doc.design == 'Modern',
+                        cvMinimal:
+                            _doc.type == 'CV / Resume' &&
+                            _doc.design == 'Minimal',
+                        cvAts:
+                            _doc.type == 'CV / Resume' &&
+                            _doc.design == 'ATS Friendly',
+                        fontFamily:
+                            _doc.v('_cvFont') == 'Serif' &&
+                                _doc.design != 'ATS Friendly'
+                            ? 'serif'
+                            : 'JiggoSans',
                       )));
       if (!mounted || !_active) return;
       final name = localFileName(_doc.title, LocalFileKind.pdf);
@@ -753,7 +1023,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
   }
 
   Widget _field(GuidedField field) {
-    final date = ['start', 'end', 'date', 'cvDob'].contains(field.id);
+    final date = ['start', 'end', 'date', 'due', 'cvDob'].contains(field.id);
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: TextFormField(
@@ -765,9 +1035,32 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         minLines: field.multiline ? 3 : 1,
         maxLines: field.multiline ? 5 : 1,
         maxLength: field.max,
+        keyboardType: switch (field.id) {
+          'email' => TextInputType.emailAddress,
+          'phone' => TextInputType.phone,
+          'linkedin' || 'portfolio' => TextInputType.url,
+          _ => field.multiline ? TextInputType.multiline : TextInputType.text,
+        },
         decoration: InputDecoration(
-          labelText: '${context.tr(field.label)}${field.required ? ' *' : ''}',
+          labelText: field.required
+              ? '${context.tr(field.label)} *'
+              : _doc.type == 'CV / Resume' &&
+                    ['city', 'country'].contains(field.id)
+              ? context.tr(field.label)
+              : '${context.tr(field.label)} · ${context.tr('Optional')}',
           hintText: context.tr(field.hint),
+          counterText: _doc.type == 'CV / Resume' && !field.multiline
+              ? ''
+              : null,
+          prefixIcon: _doc.type == 'CV / Resume'
+              ? switch (field.id) {
+                  'name' => const Icon(Icons.person_outline),
+                  'email' => const Icon(Icons.mail_outline),
+                  'phone' => const Icon(Icons.phone_outlined),
+                  'linkedin' || 'portfolio' => const Icon(Icons.link),
+                  _ => null,
+                }
+              : null,
           alignLabelWithHint: true,
           border: const OutlineInputBorder(),
           suffixIcon: date
@@ -798,12 +1091,25 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         Text(context.tr(label), style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         for (var i = 0; i < inputs.length; i++)
-          if (education && readCvEducation(data[i]) != null)
+          if ((education && readCvEducation(data[i]) != null) ||
+              (!education && readCvExperience(data[i]) != null))
             Card(
               child: ListTile(
-                title: Text(cvEducationSummary(data[i])),
-                subtitle: Text(context.tr('Tap to edit education details')),
-                onTap: _busy ? null : () => _editEducation(i),
+                title: Text(
+                  education
+                      ? cvEducationSummary(data[i])
+                      : cvExperienceSummary(data[i]),
+                ),
+                subtitle: Text(
+                  context.tr(
+                    education
+                        ? 'Tap to edit education details'
+                        : 'Tap to edit experience details',
+                  ),
+                ),
+                onTap: _busy
+                    ? null
+                    : () => education ? _editEducation(i) : _editExperience(i),
                 trailing: IconButton(
                   tooltip: context.tr('Remove'),
                   onPressed: _busy
@@ -884,9 +1190,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                     if (education) {
                       _addEducation();
                     } else {
-                      inputs.add(TextEditingController());
-                      data.add('');
-                      _changed();
+                      _addExperience();
                     }
                   },
             icon: const Icon(Icons.add),
@@ -1045,9 +1349,35 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         ],
       );
     }
-    if (!field.required &&
-        !(_doc.type == 'CV / Resume' &&
-            ['email', 'phone'].contains(field.id))) {
+    if (_doc.type == 'CV / Resume' &&
+        [
+          'email',
+          'phone',
+          'city',
+          'country',
+          'linkedin',
+          'portfolio',
+        ].contains(field.id)) {
+      return _field(field);
+    }
+    if ([
+      'hiringManager',
+      'jobSummary',
+      'jobSubject',
+      'jobInstitution',
+      'jobWork',
+      'jobSkills',
+      'leaveSubject',
+      'leaveExtra',
+      'due',
+      'paymentInstructions',
+      'position',
+      'contact',
+      'organizationAddress',
+    ].contains(field.id)) {
+      return _field(field);
+    }
+    if (!field.required) {
       return ExpansionTile(
         key: ValueKey('optional-${field.id}'),
         initiallyExpanded: _doc.v(field.id).isNotEmpty,
@@ -1058,6 +1388,8 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     return _field(field);
   }
 
+  bool _moreCvSkills = false;
+
   Widget _selectionControl(DocumentSelection spec, {GuidedField? field}) {
     final chosen = selectedOptions(_doc, spec);
     final custom = _fields.putIfAbsent(
@@ -1066,6 +1398,14 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     );
     void update(List<String> options, String other) {
       applyDocumentSelection(_doc, spec, options, other);
+      if (spec.id == 'mode') {
+        final experienced = options.contains('Experienced');
+        final noExperience = documentSelections(_doc)
+            .firstWhere((s) => s.id == 'noExperience');
+        applyDocumentSelection(_doc, noExperience, [
+          experienced ? 'no' : 'yes',
+        ], '');
+      }
       if (spec.id == 'context') {
         final recipient = documentSelections(_doc)
             .firstWhere((s) => s.id == 'recipient');
@@ -1086,6 +1426,10 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       _changed();
     }
 
+    final skillPicker = spec.id == 'skills';
+    final suggestions = skillPicker
+        ? spec.options.take(_moreCvSkills ? spec.options.length : 6)
+        : spec.options;
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: Column(
@@ -1100,7 +1444,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
             spacing: 8,
             runSpacing: 6,
             children: [
-              for (final option in spec.options)
+              for (final option in suggestions)
                 FilterChip(
                   key: ValueKey('select-${spec.id}-$option'),
                   label: Text(
@@ -1112,6 +1456,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                           : option,
                     ),
                   ),
+                  showCheckmark: spec.id == 'mode' ? false : null,
                   selected: chosen.contains(option),
                   onSelected: _busy
                       ? null
@@ -1129,6 +1474,134 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                 ),
             ],
           ),
+          if (skillPicker) ...[
+            TextButton.icon(
+              onPressed: _busy
+                  ? null
+                  : () => setState(() => _moreCvSkills = !_moreCvSkills),
+              icon: Icon(_moreCvSkills ? Icons.expand_less : Icons.expand_more),
+              label: Text(
+                context.tr(_moreCvSkills ? 'View less' : 'View more'),
+              ),
+            ),
+            if (chosen.isNotEmpty) ...[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Flexible(child: Text(context.tr('Selected skills'))),
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () {
+                            custom.clear();
+                            update([], '');
+                          },
+                    child: Text(context.tr('Clear all')),
+                  ),
+                ],
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final option in chosen)
+                    InputChip(
+                      label: Text(
+                        option == 'Other' && custom.text.trim().isNotEmpty
+                            ? custom.text.trim()
+                            : context.tr(option),
+                      ),
+                      onDeleted: _busy
+                          ? null
+                          : () {
+                              if (option == 'Other') custom.clear();
+                              update(
+                                chosen.where((item) => item != option).toList(),
+                                custom.text,
+                              );
+                            },
+                    ),
+                ],
+              ),
+              for (final option in chosen)
+                if (option != 'Other' || custom.text.trim().isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: DropdownButtonFormField<String>(
+                      key: ValueKey('skill-level-$option'),
+                      initialValue:
+                          [
+                            'Basic',
+                            'Intermediate',
+                            'Advanced',
+                          ].contains(_doc.v('_skillLevel_$option'))
+                          ? _doc.v('_skillLevel_$option')
+                          : '',
+                      decoration: InputDecoration(
+                        labelText:
+                            '${context.tr(option)} · ${context.tr('Proficiency')}',
+                      ),
+                      items: [
+                        DropdownMenuItem(
+                          value: '',
+                          child: Text(context.tr('Optional')),
+                        ),
+                        for (final level in [
+                          'Basic',
+                          'Intermediate',
+                          'Advanced',
+                        ])
+                          DropdownMenuItem(
+                            value: level,
+                            child: Text(context.tr(level)),
+                          ),
+                      ],
+                      onChanged: _busy
+                          ? null
+                          : (level) {
+                              _doc.values['_skillLevel_$option'] = level ?? '';
+                              _changed();
+                            },
+                    ),
+                  ),
+            ],
+          ],
+          if (spec.id == 'languages')
+            for (final option in chosen)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: DropdownButtonFormField<String>(
+                  key: ValueKey('language-level-$option'),
+                  initialValue:
+                      [
+                        'Basic',
+                        'Intermediate',
+                        'Fluent',
+                      ].contains(_doc.v('_languageLevel_$option'))
+                      ? _doc.v('_languageLevel_$option')
+                      : 'Intermediate',
+                  decoration: InputDecoration(
+                    labelText:
+                        '${context.tr(option)} · ${context.tr('Proficiency')}',
+                    border: const OutlineInputBorder(),
+                  ),
+                  items: ['Basic', 'Intermediate', 'Fluent']
+                      .map(
+                        (level) => DropdownMenuItem(
+                          value: level,
+                          child: Text(context.tr(level)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: _busy
+                      ? null
+                      : (level) {
+                          if (level == null) return;
+                          _doc.values['_languageLevel_$option'] = level;
+                          _changed();
+                        },
+                ),
+              ),
           if (chosen.contains('Other'))
             Padding(
               padding: const EdgeInsets.only(top: 12),
@@ -1180,6 +1653,127 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     row.text = text;
     _doc.education[current] = text;
     _changed();
+  }
+
+  Future<void> _editExperience(int index) async {
+    final row = _experience[index];
+    final text = await showDialog<String>(
+      context: context,
+      builder: (_) => CvExperienceDialog(
+        language: _doc.language,
+        initial: readCvExperience(_doc.experience[index]),
+      ),
+    );
+    if (!_active || text == null || !_experience.contains(row)) return;
+    final current = _experience.indexOf(row);
+    row.text = text;
+    _doc.experience[current] = text;
+    _changed();
+  }
+
+  Future<void> _addExperience() async {
+    if (_busy || !_active || _experience.length >= 8) return;
+    final text = await showDialog<String>(
+      context: context,
+      builder: (_) => CvExperienceDialog(language: _doc.language),
+    );
+    if (!_active || text == null) return;
+    _experience.add(TextEditingController(text: text));
+    _doc.experience.add(text);
+    _changed();
+  }
+
+  Future<void> _editProject(int index) async {
+    final rows = readCvProjects(_doc.v('projects'));
+    if (index < 0 || index >= rows.length) return;
+    final result = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (_) =>
+          CvProjectDialog(language: _doc.language, initial: rows[index]),
+    );
+    if (!_active || result == null) return;
+    rows[index] = result;
+    _doc.values['projects'] = cvProjectsPrefix + jsonEncode(rows);
+    _changed();
+  }
+
+  Future<void> _addProject() async {
+    if (_busy || !_active) return;
+    final result = await showDialog<Map<String, String>>(
+      context: context,
+      builder: (_) => CvProjectDialog(language: _doc.language),
+    );
+    if (!_active || result == null) return;
+    final rows = readCvProjects(_doc.v('projects'));
+    final legacy = _doc.v('projects');
+    if (rows.isEmpty &&
+        legacy.isNotEmpty &&
+        !legacy.startsWith(cvProjectsPrefix)) {
+      rows.add({'name': '', 'description': legacy, 'link': ''});
+    }
+    if (rows.length >= 10) return;
+    rows.add(result);
+    _doc.values['projects'] = cvProjectsPrefix + jsonEncode(rows);
+    _changed();
+  }
+
+  Widget _cvProjects() {
+    final rows = readCvProjects(_doc.v('projects'));
+    final legacy =
+        _doc.v('projects').isNotEmpty &&
+        !_doc.v('projects').startsWith(cvProjectsPrefix);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          context.tr(
+            _doc.v('mode') == 'Student' ? 'Projects & Internships' : 'Projects',
+          ),
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        const SizedBox(height: 8),
+        if (legacy)
+          _field(
+            const GuidedField(
+              'projects',
+              'Projects or training',
+              'Optional: include only your real work or training',
+              max: 500,
+              multiline: true,
+            ),
+          ),
+        for (var i = 0; i < rows.length; i++)
+          Card(
+            child: ListTile(
+              title: Text(
+                rows[i]['name']!.isEmpty
+                    ? context.tr('Project details')
+                    : rows[i]['name']!,
+              ),
+              subtitle: Text(rows[i]['description'] ?? ''),
+              onTap: _busy ? null : () => _editProject(i),
+              trailing: IconButton(
+                tooltip: context.tr('Remove'),
+                onPressed: _busy
+                    ? null
+                    : () {
+                        rows.removeAt(i);
+                        _doc.values['projects'] =
+                            cvProjectsPrefix + jsonEncode(rows);
+                        _changed();
+                      },
+                icon: const Icon(Icons.close),
+              ),
+            ),
+          ),
+        if (rows.length < 10)
+          OutlinedButton.icon(
+            onPressed: _busy ? null : _addProject,
+            icon: const Icon(Icons.add),
+            label: Text(context.tr('Add project')),
+          ),
+      ],
+    );
   }
 
   Future<void> _addCvPhoto() async {
@@ -1313,8 +1907,12 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
   );
 
   List<Widget> _cvReview() => [
-    Text(context.tr('Choose what you know, then preview your CV.')),
-    const SizedBox(height: 16),
+    if (_doc.v('mode') == 'Student') ...[
+      _cvReviewSection(
+        Icons.school_outlined,
+        _field(_doc.fields.firstWhere((f) => f.id == 'cvTraining')),
+      ),
+    ],
     _cvReviewSection(
       Icons.auto_awesome_outlined,
       _selectField(_doc.fields.firstWhere((f) => f.id == 'skills')),
@@ -1323,6 +1921,17 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       Icons.translate,
       _selectField(_doc.fields.firstWhere((f) => f.id == 'languages')),
     ),
+    _cvReviewSection(
+      Icons.emoji_events_outlined,
+      _field(_doc.fields.firstWhere((f) => f.id == 'cvCertificates')),
+    ),
+    if (_doc.v('mode') != 'Student')
+      _cvReviewSection(Icons.work_outline, _cvProjects()),
+    if (_doc.v('mode') == 'First job')
+      _cvReviewSection(
+        Icons.school_outlined,
+        _field(_doc.fields.firstWhere((f) => f.id == 'cvTraining')),
+      ),
     Card(
       margin: const EdgeInsets.only(bottom: 16),
       elevation: 0,
@@ -1335,30 +1944,43 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         children: [
           for (final id in [
             'cvObjective',
-            'projects',
-            'cvHobbies',
-            'cvReferences',
-          ]) ...[
-            _selectField(_doc.fields.firstWhere((f) => f.id == id)),
-            if (id == 'cvObjective')
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: _busy
-                      ? null
-                      : () {
-                          final text = _doc.label(
-                            'I am seeking an opportunity to contribute my skills, learn through practical work and support the goals of the organisation.',
-                            'নিজের দক্ষতা কাজে লাগিয়ে বাস্তব অভিজ্ঞতা অর্জন এবং প্রতিষ্ঠানের লক্ষ্য পূরণে অবদান রাখার সুযোগ চাই।',
-                          );
-                          _c('cvObjective').text = text;
-                          _set('cvObjective', text);
-                        },
-                  icon: const Icon(Icons.add),
-                  label: Text(context.tr('Use a simple career objective')),
-                ),
-              ),
-          ],
+            if (_doc.v('mode') == 'Experienced') 'cvTraining',
+            'cvVolunteer',
+          ]) ...[_field(_doc.fields.firstWhere((f) => f.id == id))],
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            value:
+                _doc.v('_cvIncludeHobbies') == 'yes' ||
+                (_doc.v('_cvIncludeHobbies').isEmpty &&
+                    _doc.v('cvHobbies').isNotEmpty),
+            title: Text('${context.tr('Include')} ${context.tr('Hobbies')}'),
+            onChanged: _busy
+                ? null
+                : (value) =>
+                      _set('_cvIncludeHobbies', value == true ? 'yes' : 'no'),
+          ),
+          if (_doc.v('_cvIncludeHobbies') == 'yes' ||
+              (_doc.v('_cvIncludeHobbies').isEmpty &&
+                  _doc.v('cvHobbies').isNotEmpty))
+            _field(_doc.fields.firstWhere((f) => f.id == 'cvHobbies')),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            value:
+                _doc.v('_cvIncludeReferences') == 'yes' ||
+                (_doc.v('_cvIncludeReferences').isEmpty &&
+                    _doc.v('cvReferences').isNotEmpty),
+            title: Text('${context.tr('Include')} ${context.tr('References')}'),
+            onChanged: _busy
+                ? null
+                : (value) => _set(
+                    '_cvIncludeReferences',
+                    value == true ? 'yes' : 'no',
+                  ),
+          ),
+          if (_doc.v('_cvIncludeReferences') == 'yes' ||
+              (_doc.v('_cvIncludeReferences').isEmpty &&
+                  _doc.v('cvReferences').isNotEmpty))
+            _field(_doc.fields.firstWhere((f) => f.id == 'cvReferences')),
           const Divider(),
           CheckboxListTile(
             contentPadding: EdgeInsets.zero,
@@ -1379,6 +2001,13 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     final type = _doc.type, step = _doc.step;
     if (type == 'CV / Resume' && step == 2) return _cvReview();
     return [
+      if (type == 'CV / Resume' && step == 0)
+        _cvReviewSection(
+          Icons.auto_awesome,
+          Text(
+            context.tr('Use the contact details you want employers to see.'),
+          ),
+        ),
       for (final spec in documentSelections(_doc).where(
         (spec) => spec.step == step && !_doc.fields.any((f) => f.id == spec.id),
       ))
@@ -1390,24 +2019,113 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           label: Text(context.tr('Use saved CV details')),
         ),
       if (_doc.v('_assisted') != 'yes')
-        for (final f in _doc.fields.where((f) => f.step == step))
-          _selectField(f)
+        for (final f in _doc.fields.where(
+          (f) =>
+              f.step == step &&
+              !(type == 'Job Application' &&
+                  ((f.id == 'experience' &&
+                          _doc.v('jobExperienceMode') == 'No experience') ||
+                      (f.id == 'jobWork' &&
+                          _doc.v('jobExperienceMode') != 'No experience'))) &&
+              !(_doc.type == 'CV / Resume' &&
+                  step == 0 &&
+                  [
+                    'country',
+                    'cvAddress',
+                    'cvDob',
+                    'cvNationality',
+                    'cvPersonal',
+                    'cvTravel',
+                  ].contains(f.id)),
+        ))
+          if (type == 'CV / Resume' && f.id == 'city')
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final city = _field(f);
+                final country = _field(
+                  _doc.fields.firstWhere((field) => field.id == 'country'),
+                );
+                if (constraints.maxWidth < 320 ||
+                    MediaQuery.textScalerOf(context).scale(14) > 17) {
+                  return Column(children: [city, country]);
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: city),
+                    const SizedBox(width: 12),
+                    Expanded(child: country),
+                  ],
+                );
+              },
+            )
+          else
+            _selectField(f)
       else ...[
         for (final f in _doc.fields.where(
-          (f) => f.step == step && _needsAnswer(f),
+          (f) =>
+              f.step == step &&
+              _needsAnswer(f) &&
+              !(_doc.type == 'CV / Resume' &&
+                  step == 0 &&
+                  [
+                    'cvAddress',
+                    'cvDob',
+                    'cvNationality',
+                    'cvPersonal',
+                    'cvTravel',
+                  ].contains(f.id)),
         ))
           _selectField(f),
-        if (_doc.fields.any((f) => f.step == step && !_needsAnswer(f)))
+        if (_doc.fields.any(
+          (f) =>
+              f.step == step &&
+              !_needsAnswer(f) &&
+              !(_doc.type == 'CV / Resume' &&
+                  step == 0 &&
+                  [
+                    'cvAddress',
+                    'cvDob',
+                    'cvNationality',
+                    'cvPersonal',
+                    'cvTravel',
+                  ].contains(f.id)),
+        ))
           ExpansionTile(
             title: Text(context.tr('View or change other details')),
             children: [
               for (final f in _doc.fields.where(
-                (f) => f.step == step && !_needsAnswer(f),
+                (f) =>
+                    f.step == step &&
+                    !_needsAnswer(f) &&
+                    !(_doc.type == 'CV / Resume' &&
+                        step == 0 &&
+                        [
+                          'cvAddress',
+                          'cvDob',
+                          'cvNationality',
+                          'cvPersonal',
+                          'cvTravel',
+                        ].contains(f.id)),
               ))
                 _selectField(f),
             ],
           ),
       ],
+      if (step == 0 && type == 'CV / Resume')
+        ExpansionTile(
+          title: Text(context.tr('Optional personal details')),
+          children: [
+            for (final id in [
+              'cvAddress',
+              'cvDob',
+              'cvNationality',
+              'cvPersonal',
+              'cvTravel',
+            ])
+              _field(_doc.fields.firstWhere((f) => f.id == id)),
+          ],
+        ),
       if (step == 0 && type != 'Invoice')
         TextButton.icon(
           onPressed: _busy
@@ -1496,51 +2214,21 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         ),
       ],
       if (step == 1 && type == 'CV / Resume') ...[
+        if (_doc.v('mode') == 'Experienced' && _doc.v('noExperience') == 'no')
+          _repeat(false),
         _repeat(true),
         const SizedBox(height: 20),
-        if (_doc.v('noExperience') == 'no') _repeat(false),
+        if (_doc.v('mode') != 'Experienced' && _doc.v('noExperience') == 'no')
+          _repeat(false),
+        if (_doc.v('mode') == 'Student') _cvProjects(),
       ],
-      if (step == 1 && type == 'Invoice') _invoiceItems(),
-      if (step == 1 &&
-          type == 'Leave Application' &&
-          _doc.v('start').isNotEmpty &&
-          _doc.v('end').isNotEmpty)
-        Builder(
-          builder: (c) {
-            try {
-              return Text(
-                c.tr('Leave duration: {count} calendar day(s)', {
-                  'count': leaveDays(_doc.v('start'), _doc.v('end')),
-                }),
-              );
-            } catch (_) {
-              return const SizedBox.shrink();
-            }
-          },
-        ),
+      if (step == 1 && type == 'Invoice') ...[
+        _invoiceItems(),
+        _invoicePricing(),
+      ],
+      ..._documentExtras(type, step),
       if (step == 2) ...[
         if (type == 'Invoice') ...[
-          ExpansionTile(
-            title: Text(context.tr('Discount and tax (optional)')),
-            children: [
-              _field(
-                const GuidedField(
-                  'discount',
-                  'Discount amount',
-                  'Optional: 0',
-                  max: 12,
-                ),
-              ),
-              _field(
-                const GuidedField(
-                  'tax',
-                  'Tax rate (%)',
-                  'Optional: 0 to 100',
-                  max: 6,
-                ),
-              ),
-            ],
-          ),
           _totals(),
           OutlinedButton.icon(
             onPressed: _busy ? null : _rememberInvoice,
@@ -1561,42 +2249,374 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
             ),
           ),
         _language(),
-        ExpansionTile(
-          title: Text(context.tr('Check the details you entered')),
-          childrenPadding: const EdgeInsets.all(12),
-          expandedCrossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            for (final field in _doc.fields.where(
-              (field) => _doc.v(field.id).isNotEmpty,
-            ))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: SelectableText(
-                  '${context.tr(field.label)}: ${_doc.v(field.id)}',
-                ),
-              ),
-            if (_doc.education.any((s) => s.trim().isNotEmpty))
-              SelectableText(
-                '${context.tr('Education')}: ${_doc.education.where((s) => s.trim().isNotEmpty).join('\n')}',
-              ),
-            if (_doc.v('noExperience') != 'yes' &&
-                _doc.experience.any((s) => s.trim().isNotEmpty))
-              SelectableText(
-                '${context.tr('Experience')}: ${_doc.experience.where((s) => s.trim().isNotEmpty).join('\n')}',
-              ),
-            if (_doc.type == 'Invoice')
-              for (final item in _doc.items)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: SelectableText(
-                    '${item['name']} · ${item['quantity']} × ${_doc.v('currency')} ${item['rate']}',
-                  ),
-                ),
-          ],
-        ),
+        ..._reviewCards(),
       ],
     ];
   }
+
+  Widget _invoicePricing() => Column(
+    children: [
+      ExpansionTile(
+        title: Text(context.tr('Discount and tax (optional)')),
+        children: [
+          _field(
+            const GuidedField(
+              'discount',
+              'Discount amount',
+              'Optional: 0',
+              max: 12,
+            ),
+          ),
+          _field(
+            const GuidedField(
+              'tax',
+              'Tax rate (%)',
+              'Optional: 0 to 100',
+              max: 6,
+            ),
+          ),
+        ],
+      ),
+      _totals(),
+    ],
+  );
+
+  List<Widget> _reviewCards() => [
+    for (final step in [0, 1])
+      Card(
+        child: ListTile(
+          leading: Icon(step == 0 ? Icons.badge_outlined : Icons.list_alt),
+          title: Text(context.tr(step == 0 ? 'Basic details' : 'More details')),
+          subtitle: Text(
+            [
+              for (final field in _doc.fields.where(
+                (f) => f.step == step && _doc.v(f.id).isNotEmpty,
+              ))
+                '${context.tr(field.label)}: ${_doc.v(field.id)}',
+              for (final spec in documentSelections(_doc).where(
+                (spec) =>
+                    spec.step == step &&
+                    _doc.v(spec.id).isNotEmpty &&
+                    !_doc.fields.any((field) => field.id == spec.id),
+              ))
+                '${context.tr(spec.label)}: ${context.tr(_doc.v(spec.id))}',
+              if (_doc.type == 'Leave Application' &&
+                  step == 1 &&
+                  _leaveDuration != null)
+                '${context.tr('Duration')}: $_leaveDuration',
+              if (_doc.type == 'Invoice' && step == 1)
+                for (final item in _doc.items)
+                  '${item['name']} · ${item['quantity']} × ${_doc.v('currency')} ${item['rate']}',
+            ].join('\n'),
+          ),
+          trailing: TextButton(
+            onPressed: _busy ? null : () => _editReviewStep(step),
+            child: Text(context.tr('Edit')),
+          ),
+        ),
+      ),
+    if (_doc.type == 'Job Application')
+      SwitchListTile(
+        title: Text(context.tr('Save as Draft')),
+        value: _keepDraft,
+        onChanged: _busy
+            ? null
+            : (value) {
+                setState(() => _keepDraft = value);
+                if (value) _schedule();
+              },
+      ),
+  ];
+
+  String? get _leaveDuration {
+    try {
+      final days = leaveDays(_doc.v('start'), _doc.v('end'));
+      return '${days == 1 && _doc.v('_halfDay') == 'yes' ? '0.5' : '$days'} ${context.tr('days')}';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<Widget> _documentExtras(String type, int step) => [
+    if (type == 'Invoice' && step == 0) _logoActions(),
+    if (type == 'Formal Letter' && step == 0)
+      SwitchListTile(
+        title: Text(context.tr('Save this information')),
+        value: _keepDraft,
+        onChanged: _busy
+            ? null
+            : (value) {
+                setState(() => _keepDraft = value);
+                if (value) _schedule();
+              },
+      ),
+    if (type == 'Leave Application' &&
+        step == 0 &&
+        _doc.v('leaveType').isNotEmpty)
+      TextButton.icon(
+        icon: const Icon(Icons.lightbulb_outline),
+        label: Text(context.tr('Use suggested subject')),
+        onPressed: _busy
+            ? null
+            : () {
+                final type = _doc.v('leaveType');
+                final value = '$type ${context.tr('application')}';
+                _c('leaveSubject').text = value;
+                _set('leaveSubject', value);
+              },
+      ),
+    if (type == 'Leave Application' && step == 1) ...[
+      SwitchListTile(
+        title: Text(context.tr('Half-day leave')),
+        value: _doc.v('_halfDay') == 'yes',
+        onChanged:
+            _busy || _doc.v('start').isEmpty || _doc.v('start') != _doc.v('end')
+            ? null
+            : (value) => _set('_halfDay', value ? 'yes' : 'no'),
+      ),
+      if (_leaveDuration != null)
+        Text('${context.tr('Duration')}: $_leaveDuration'),
+    ],
+    if (type == 'Job Application' && step == 0)
+      _aiAction(
+        'AI Professional Summary Suggestion',
+        'Write one short professional summary for the job application from the applicant facts.',
+        field: 'jobSummary',
+      ),
+    if (type == 'Job Application' && step == 1) ...[
+      Wrap(
+        spacing: 8,
+        children: [
+          for (final skill in [
+            'Communication',
+            'Creativity',
+            'Problem solving',
+            'Teamwork',
+          ])
+            FilterChip(
+              label: Text(context.tr(skill)),
+              selected: _jobSkills.contains(skill),
+              onSelected: _busy
+                  ? null
+                  : (selected) {
+                      final values = _jobSkills;
+                      if (selected) {
+                        values.add(skill);
+                      } else {
+                        values.remove(skill);
+                      }
+                      final updated = values.join(', ');
+                      if (updated.length >
+                          _doc.fields
+                              .firstWhere((f) => f.id == 'jobSkills')
+                              .max) {
+                        return;
+                      }
+                      _c('jobSkills').text = updated;
+                      _set('jobSkills', updated);
+                    },
+            ),
+        ],
+      ),
+      if (_doc.v('jobAd').isNotEmpty)
+        _aiAction(
+          'Analyze with AI',
+          'Summarize the job advertisement requirements. Separate applicant matches that are supported by supplied facts from missing evidence.',
+        ),
+    ],
+    if (type == 'Formal Letter' && step == 1)
+      _aiAction(
+        'AI Smart Question',
+        'Ask one short question that will clarify the purpose or details of this letter.',
+      ),
+    if (type == 'Assignment' && step == 2)
+      _aiAction(
+        'AI Outline Preview',
+        'Suggest a short assignment outline with headings only. Flag insufficient source information and do not invent sources.',
+        field: 'outline',
+      ),
+  ];
+
+  List<String> get _jobSkills => _doc
+      .v('jobSkills')
+      .split(',')
+      .map((value) => value.trim())
+      .where((value) => value.isNotEmpty)
+      .toList();
+
+  Widget _aiAction(
+    String label,
+    String task, {
+    String? field,
+    bool replaceDraft = false,
+  }) => OutlinedButton.icon(
+    onPressed: _busy
+        ? null
+        : () => _documentAi(
+            label,
+            task,
+            field: field,
+            replaceDraft: replaceDraft,
+          ),
+    icon: const Icon(Icons.auto_awesome),
+    label: Text(context.tr(label)),
+  );
+
+  Future<void> _documentAi(
+    String label,
+    String task, {
+    String? field,
+    bool replaceDraft = false,
+  }) async {
+    if (_busy || !_active) return;
+    setState(() {
+      _busy = true;
+      _notice = null;
+    });
+    try {
+      if (widget.gateway == null &&
+          !await AiEligibilityService.ensure(context)) {
+        return;
+      }
+      if (!mounted || !_active) return;
+      final request = GuidedDocument.decode(
+        _doc.type,
+        jsonEncode(_doc.toJson()),
+      );
+      request.values['_documentTask'] = task;
+      request.preview = replaceDraft ? _preview.text : '';
+      final result =
+          await (widget.gateway ?? FirebaseGuidedDocumentGateway(_owner!))
+              .generate(request);
+      if (!mounted || !_active) return;
+      final output = result['document'];
+      if (output is! String || output.trim().isEmpty || output.length > 20000) {
+        throw const FormatException('ai-result');
+      }
+      final limit = field == null
+          ? 20000
+          : _doc.fields.firstWhere((f) => f.id == field).max;
+      final canApply =
+          (field != null || replaceDraft) && output.trim().length <= limit;
+      setState(() => _waitingForUser = true);
+      final applied = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          scrollable: true,
+          title: Text(c.tr(label)),
+          content: SelectableText(output.trim()),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c),
+              child: Text(c.tr('Close')),
+            ),
+            if (canApply)
+              FilledButton(
+                onPressed: () => Navigator.pop(c, true),
+                child: Text(c.tr('Apply')),
+              ),
+          ],
+        ),
+      );
+      if (!_active || applied != true) return;
+      if (field != null) {
+        _c(field).text = output.trim();
+        _set(field, output.trim());
+      } else {
+        _preview.text = output.trim();
+        _pdf = null;
+        _doc.aiGenerated = true;
+        _schedule();
+      }
+    } on FirebaseFunctionsException catch (error) {
+      if (_active) {
+        setState(
+          () => _notice =
+              aiSafetyMessage(error.details) ??
+              (error.code == 'resource-exhausted'
+                  ? aiLimitMessage(error.details)
+                  : 'Could not complete the AI request.'),
+        );
+      }
+    } catch (_) {
+      if (_active) {
+        setState(() => _notice = 'Could not complete the AI request.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _waitingForUser = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _downloadWord() async {
+    if (_busy || !_active || _preview.text.trim().isEmpty) return;
+    setState(() => _busy = true);
+    try {
+      final bytes = DocxCodec().encode([
+        for (final line in _documentOutput.split('\n'))
+          {'insert': '${line.replaceFirst(RegExp(r'^#{1,6} +'), '')}\n'},
+      ]);
+      final result = await DeviceDocxFiles().save(
+        bytes,
+        docxFilename(_doc.title),
+      );
+      if (mounted && _active) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              context.tr(
+                result == PdfDelivery.cancelled
+                    ? 'Cancelled. Your draft is kept.'
+                    : 'Word export requested.',
+              ),
+            ),
+          ),
+        );
+      }
+    } catch (_) {
+      if (_active) setState(() => _notice = 'Unable to export Word.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  bool get _canUseLogo => ['Invoice', 'Formal Letter'].contains(_doc.type);
+
+  Uint8List? get _documentLogo => _canUseLogo && _doc.cvPhoto.isNotEmpty
+      ? base64Decode(_doc.cvPhoto)
+      : null;
+
+  Widget _logoActions() => Wrap(
+    spacing: 8,
+    children: [
+      OutlinedButton.icon(
+        onPressed: _busy ? null : _addCvPhoto,
+        icon: const Icon(Icons.image_outlined),
+        label: Text(context.tr('Add logo')),
+      ),
+      if (_doc.cvPhoto.isNotEmpty)
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  setState(() {
+                    _doc.cvPhoto = '';
+                    _pdf = null;
+                  });
+                  _schedule();
+                },
+          child: Text(context.tr('Remove logo')),
+        ),
+    ],
+  );
+
+  String get _documentOutput => !_isWordDocument || _doc.v('signature').isEmpty
+      ? _preview.text
+      : '${_preview.text}\n\n${safe(_doc.v('signature'))}';
 
   Widget _language() => DropdownButtonFormField<String>(
     key: const ValueKey('guided-language'),
@@ -1867,6 +2887,432 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     }
   }
 
+  List<String> _cvAvailableSections() => [
+    if (_doc.v('cvSummary').isNotEmpty) 'summary',
+    if (_doc.v('cvObjective').isNotEmpty) 'objective',
+    if (_doc.education.any((value) => value.trim().isNotEmpty)) 'education',
+    if (_doc.v('noExperience') != 'yes' &&
+        _doc.experience.any((value) => value.trim().isNotEmpty))
+      'experience',
+    if (_doc.v('skills').isNotEmpty) 'skills',
+    if (_doc.v('languages').isNotEmpty) 'languages',
+    if (_doc.v('projects').startsWith(cvProjectsPrefix)
+        ? readCvProjects(_doc.v('projects')).isNotEmpty
+        : _doc.v('projects').isNotEmpty)
+      'projects',
+    if (_doc.v('cvDob').isNotEmpty ||
+        _doc.v('cvNationality').isNotEmpty ||
+        _doc.v('cvPersonal').isNotEmpty)
+      'personal',
+    if (_doc.v('cvTravel').isNotEmpty) 'travel',
+    if (_doc.v('cvHobbies').isNotEmpty &&
+        (_doc.v('_cvIncludeHobbies') == 'yes' ||
+            _doc.v('_cvIncludeHobbies').isEmpty))
+      'hobbies',
+    if (_doc.v('cvCertificates').isNotEmpty) 'certificates',
+    if (_doc.v('cvTraining').isNotEmpty) 'training',
+    if (_doc.v('cvVolunteer').isNotEmpty) 'volunteer',
+    if (_doc.v('cvReferences').isNotEmpty &&
+        (_doc.v('_cvIncludeReferences') == 'yes' ||
+            _doc.v('_cvIncludeReferences').isEmpty))
+      'references',
+    if (_doc.v('_cvDeclaration') == 'yes') 'declaration',
+  ];
+
+  List<String> _cvOrder() {
+    try {
+      final stored = List<String>.from(
+        jsonDecode(_doc.v('_cvSectionOrder')) as List,
+      );
+      return [
+        ...stored.where(cvSectionIds.contains),
+        ...cvSectionIds.where((id) => !stored.contains(id)),
+      ];
+    } catch (_) {
+      return List<String>.of(cvSectionIds);
+    }
+  }
+
+  Set<String> _cvHidden() {
+    try {
+      return Set<String>.from(jsonDecode(_doc.v('_cvHiddenSections')) as List)
+          .where(cvSectionIds.contains)
+          .toSet();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  void _refreshCvSections() {
+    _preview.text = _doc.localContent;
+    _doc.preview = _preview.text;
+    _pdf = null;
+    _schedule();
+    setState(() {});
+  }
+
+  Widget _cvSectionControls() {
+    final available = _cvAvailableSections();
+    final hidden = _cvHidden();
+    final order = _cvOrder().where(available.contains).toList();
+    return ExpansionTile(
+      title: Text(context.tr('Show, hide or reorder sections')),
+      children: [
+        for (var i = 0; i < order.length; i++)
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: Text(context.tr(cvSectionLabels[order[i]]!)),
+            leading: Switch(
+              value: !hidden.contains(order[i]),
+              onChanged: (show) {
+                if (show) {
+                  hidden.remove(order[i]);
+                } else {
+                  hidden.add(order[i]);
+                }
+                _doc.values['_cvHiddenSections'] = jsonEncode(hidden.toList());
+                _refreshCvSections();
+              },
+            ),
+            trailing: Wrap(
+              spacing: 0,
+              children: [
+                IconButton(
+                  tooltip: context.tr('Move up'),
+                  onPressed: i == 0
+                      ? null
+                      : () {
+                          final all = _cvOrder();
+                          final a = all.indexOf(order[i]);
+                          final b = all.indexOf(order[i - 1]);
+                          if (a >= 0 && b >= 0) {
+                            final item = all.removeAt(a);
+                            all.insert(b, item);
+                            _doc.values['_cvSectionOrder'] = jsonEncode(all);
+                            _refreshCvSections();
+                          }
+                        },
+                  icon: const Icon(Icons.keyboard_arrow_up),
+                ),
+                IconButton(
+                  tooltip: context.tr('Move down'),
+                  onPressed: i == order.length - 1
+                      ? null
+                      : () {
+                          final all = _cvOrder();
+                          final a = all.indexOf(order[i]);
+                          final b = all.indexOf(order[i + 1]);
+                          if (a >= 0 && b >= 0) {
+                            final item = all.removeAt(a);
+                            all.insert(b, item);
+                            _doc.values['_cvSectionOrder'] = jsonEncode(all);
+                            _refreshCvSections();
+                          }
+                        },
+                  icon: const Icon(Icons.keyboard_arrow_down),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _wizardProgress() => Builder(
+    builder: (context) {
+      final colors = Theme.of(context).colorScheme;
+      final step = _doc.step;
+      final title = (_doc.type == 'CV / Resume'
+          ? [
+              'Personal information',
+              'Education & Experience',
+              'Skills & Extras',
+              'Design & Preview',
+            ]
+          : [
+              'Basic details',
+              'More details',
+              'Review details',
+              'Preview',
+            ])[step];
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 24),
+        child: Column(
+          children: [
+            Semantics(
+              label: context.tr('Step {number} of 4', {'number': step + 1}),
+              child: ExcludeSemantics(
+                child: Row(
+                  children: [
+                    for (var i = 0; i < 4; i++) ...[
+                      if (i > 0)
+                        Expanded(
+                          child: Divider(
+                            color: i <= step
+                                ? colors.primary
+                                : colors.primaryContainer,
+                            thickness: 2,
+                          ),
+                        ),
+                      CircleAvatar(
+                        radius: 15,
+                        backgroundColor: i <= step
+                            ? colors.primary
+                            : colors.primaryContainer,
+                        foregroundColor: i <= step
+                            ? colors.onPrimary
+                            : colors.onPrimaryContainer,
+                        child: Text('${i + 1}'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              context.tr(title),
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _wizardNavigation() {
+    final finalStep = _doc.step == 3;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+        child: Row(
+          children: [
+            if (_doc.step > 0) ...[
+              OutlinedButton(
+                onPressed: _busy ? null : _back,
+                child: Text(context.tr('Back')),
+              ),
+              const SizedBox(width: 12),
+            ],
+            Expanded(
+              child: FilledButton.icon(
+                key: ValueKey(finalStep ? 'cv-download' : 'guided-next'),
+                onPressed: _busy
+                    ? null
+                    : (finalStep ? () => _deliver('download') : _next),
+                icon: Icon(finalStep ? Icons.download : Icons.arrow_forward),
+                label: Text(
+                  context.tr(
+                    finalStep
+                        ? 'Download PDF'
+                        : _returnToReviewFrom != null
+                        ? 'Return to review'
+                        : _doc.step == 2 && _isWritingDocument
+                        ? 'Create draft'
+                        : _doc.step == 2 && _doc.type == 'Invoice'
+                        ? 'Preview invoice'
+                        : 'Next',
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cvTemplatePicker() => Builder(
+    builder: (context) {
+      const featured = ['Minimal', 'Modern Sidebar', 'ATS Friendly'];
+      final colors = Theme.of(context).colorScheme;
+      void select(String value) {
+        if (value == _doc.design) return;
+        setState(() => _doc.design = value);
+        _pdf = null;
+        _schedule();
+      }
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            context.tr('Choose template'),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final design in featured)
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 3),
+                    child: Semantics(
+                      selected: _doc.design == design,
+                      button: true,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: _busy ? null : () => select(design),
+                        child: Column(
+                          children: [
+                            Container(
+                              height: 88,
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: _doc.design == design
+                                      ? colors.primary
+                                      : colors.outlineVariant,
+                                  width: _doc.design == design ? 2 : 1,
+                                ),
+                              ),
+                              padding: const EdgeInsets.all(8),
+                              child: ExcludeSemantics(
+                                child: Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    if (design == 'Modern Sidebar') ...[
+                                      Container(
+                                        width: 16,
+                                        color: Color(
+                                          cvPalette[_doc.v('_cvColor')] ??
+                                              cvPalette['Teal']!,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                    ],
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          FractionallySizedBox(
+                                            widthFactor: design == 'Minimal'
+                                                ? .85
+                                                : .65,
+                                            child: Container(
+                                              height: 5,
+                                              color: const Color(0xff292342),
+                                            ),
+                                          ),
+                                          for (var i = 0; i < 3; i++) ...[
+                                            const SizedBox(height: 5),
+                                            Container(
+                                              width: 14,
+                                              height: 3,
+                                              color: const Color(0xff685b84),
+                                            ),
+                                            const SizedBox(height: 3),
+                                            const Divider(
+                                              height: 2,
+                                              color: Color(0xffcbc5d3),
+                                            ),
+                                            const Divider(
+                                              height: 3,
+                                              endIndent: 5,
+                                              color: Color(0xffcbc5d3),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              context.tr(design),
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          KeyedSubtree(
+            key: const ValueKey('cv-design'),
+            child: DropdownButtonFormField<String>(
+              key: ValueKey(_doc.design),
+              initialValue: _doc.design,
+              isExpanded: true,
+              decoration: InputDecoration(
+                labelText: context.tr('All templates'),
+              ),
+              items:
+                  [
+                        ...featured,
+                        'BD Classic',
+                        'BD Traditional',
+                        'Simple',
+                        'Modern',
+                      ]
+                      .map(
+                        (design) => DropdownMenuItem(
+                          value: design,
+                          child: Text(context.tr(design)),
+                        ),
+                      )
+                      .toList(),
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      if (value != null) select(value);
+                    },
+            ),
+          ),
+        ],
+      );
+    },
+  );
+
+  Widget _cvColorPicker() => Builder(
+    builder: (context) {
+      final selected = _doc.v('_cvColor').isEmpty ? 'Teal' : _doc.v('_cvColor');
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            context.tr('Pick a color'),
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          Wrap(
+            children: [
+              for (final entry in cvPalette.entries)
+                IconButton(
+                  key: ValueKey('cv-color-${entry.key}'),
+                  tooltip: context.tr(entry.key),
+                  isSelected: selected == entry.key,
+                  icon: Icon(Icons.circle, color: Color(entry.value)),
+                  selectedIcon: Icon(
+                    Icons.radio_button_checked,
+                    color: Color(entry.value),
+                  ),
+                  onPressed: _busy
+                      ? null
+                      : () {
+                          _doc.values['_cvColor'] = entry.key;
+                          _pdf = null;
+                          setState(() {});
+                          _schedule();
+                        },
+                ),
+            ],
+          ),
+        ],
+      );
+    },
+  );
+
   Widget _previewContent() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
@@ -1878,36 +3324,122 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           max: 150,
         ),
       ),
-      if (_doc.type == 'CV / Resume')
+      if (_doc.type == 'Formal Letter') _logoActions(),
+      if (_documentLogo case final logo?)
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Image.memory(logo, width: 96, height: 54, fit: BoxFit.contain),
+        ),
+      if (_isWritingDocument) ...[
+        Wrap(
+          spacing: 8,
+          children: [
+            _aiAction(
+              'AI Improve',
+              'Improve the supplied draft for clarity.',
+              replaceDraft: true,
+            ),
+            _aiAction(
+              'Grammar Fix',
+              'Correct grammar, spelling and punctuation in the supplied draft. Keep the original tone.',
+              replaceDraft: true,
+            ),
+            if (_doc.type == 'Job Application')
+              _aiAction(
+                'Regenerate Draft',
+                'Write a fresh job application using the supplied applicant facts.',
+                replaceDraft: true,
+              ),
+            PopupMenuButton<String>(
+              enabled: !_busy,
+              tooltip: context.tr('Change tone'),
+              onSelected: (tone) => _documentAi(
+                'Change tone',
+                'Rewrite the supplied draft in a $tone tone.',
+                replaceDraft: true,
+              ),
+              itemBuilder: (_) => [
+                for (final tone in ['Formal', 'Professional', 'Simple'])
+                  PopupMenuItem(value: tone, child: Text(context.tr(tone))),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(context.tr('Change tone')),
+              ),
+            ),
+          ],
+        ),
+        if (_isWordDocument) ...[
+          DropdownButtonFormField<String>(
+            initialValue: _doc.v('_cvFont') == 'Serif' ? 'Serif' : 'Sans Serif',
+            decoration: InputDecoration(labelText: context.tr('Font')),
+            items: [
+              for (final font in ['Sans Serif', 'Serif'])
+                DropdownMenuItem(value: font, child: Text(context.tr(font))),
+            ],
+            onChanged: _busy
+                ? null
+                : (font) {
+                    if (font == null) return;
+                    setState(() {
+                      _doc.values['_cvFont'] = font;
+                      _pdf = null;
+                    });
+                    _schedule();
+                  },
+          ),
+          _field(_doc.fields.firstWhere((field) => field.id == 'signature')),
+        ],
+      ],
+      if (_doc.type == 'CV / Resume') ...[
+        _cvReviewSection(
+          Icons.auto_awesome,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _field(_doc.fields.firstWhere((f) => f.id == 'cvSummary')),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _generateCvSummary,
+                icon: const Icon(Icons.auto_awesome),
+                label: Text(
+                  context.tr(
+                    _doc.v('cvSummary').isEmpty
+                        ? 'Generate Professional Summary'
+                        : 'Improve with AI',
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        _cvTemplatePicker(),
+      ],
+      if (_doc.type == 'CV / Resume' &&
+          !referenceCvDesigns.contains(_doc.design) &&
+          !['BD Traditional', 'ATS Friendly'].contains(_doc.design))
         DropdownButtonFormField<String>(
-          key: const ValueKey('cv-design'),
-          initialValue: _doc.design,
-          isExpanded: true,
+          key: const ValueKey('cv-font'),
+          initialValue: _doc.v('_cvFont') == 'Serif' ? 'Serif' : 'Sans Serif',
           decoration: InputDecoration(
-            labelText: context.tr('CV design'),
+            labelText: context.tr('Font'),
             border: const OutlineInputBorder(),
           ),
-          items:
-              [
-                    'Modern Sidebar',
-                    'BD Classic',
-                    'BD Traditional',
-                    'Simple',
-                    'Modern',
-                  ]
-                  .map(
-                    (s) =>
-                        DropdownMenuItem(value: s, child: Text(context.tr(s))),
-                  )
-                  .toList(),
+          items: ['Sans Serif', 'Serif']
+              .map(
+                (font) => DropdownMenuItem(
+                  value: font,
+                  child: Text(context.tr(font)),
+                ),
+              )
+              .toList(),
           onChanged: _busy
               ? null
-              : (v) {
-                  if (v != null) {
-                    setState(() => _doc.design = v);
-                    _pdf = null;
-                    _schedule();
-                  }
+              : (font) {
+                  if (font == null) return;
+                  _doc.values['_cvFont'] = font;
+                  _pdf = null;
+                  setState(() {});
+                  _schedule();
                 },
         ),
       if (_doc.type == 'CV / Resume' &&
@@ -1932,6 +3464,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
               maxLength: 20000,
               onChanged: (value) {
                 _doc.preview = value;
+                _cvReviewText = null;
                 _pdf = null;
                 _schedule();
                 setState(() {});
@@ -1946,33 +3479,8 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           ],
         ),
       if (_doc.type == 'CV / Resume' && _doc.design == 'Modern Sidebar')
-        Wrap(
-          spacing: 8,
-          children: [
-            for (final name in cvPalette.keys)
-              ChoiceChip(
-                key: ValueKey('cv-color-$name'),
-                label: Text(context.tr(name)),
-                avatar: CircleAvatar(
-                  radius: 7,
-                  backgroundColor: Color(cvPalette[name]!),
-                ),
-                selected:
-                    (_doc.v('_cvColor').isEmpty
-                        ? 'Teal'
-                        : _doc.v('_cvColor')) ==
-                    name,
-                onSelected: _busy
-                    ? null
-                    : (_) {
-                        _doc.values['_cvColor'] = name;
-                        _pdf = null;
-                        setState(() {});
-                        _schedule();
-                      },
-              ),
-          ],
-        ),
+        _cvColorPicker(),
+      if (_doc.type == 'CV / Resume') _cvSectionControls(),
       if (_doc.type == 'CV / Resume' &&
           referenceCvDesigns.contains(_doc.design))
         CvReferencePaper(
@@ -2001,7 +3509,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
             borderRadius: BorderRadius.circular(8),
           ),
           child: MarkdownBody(
-            data: _preview.text,
+            data: _documentOutput,
             imageBuilder: (uri, title, alt) => Text(alt ?? ''),
             selectable: true,
             styleSheet:
@@ -2012,25 +3520,35 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                     ),
                   ),
                 ).copyWith(
-                  p: const TextStyle(
+                  p: TextStyle(
                     color: Colors.black,
-                    fontFamily: 'JiggoSans',
+                    fontFamily: _doc.v('_cvFont') == 'Serif'
+                        ? 'serif'
+                        : 'JiggoSans',
                     fontFamilyFallback: ['JiggoBengali'],
                     fontSize: 14,
                   ),
                   h1: TextStyle(
+                    fontFamily: _doc.v('_cvFont') == 'Serif'
+                        ? 'serif'
+                        : 'JiggoSans',
+                    fontFamilyFallback: const ['JiggoBengali'],
                     color: _doc.design == 'Modern'
                         ? const Color(0xff4355c8)
                         : Colors.black,
                     fontWeight: FontWeight.bold,
-                    fontSize: 24,
+                    fontSize: _doc.design == 'Minimal' ? 26 : 24,
                   ),
                   h2: TextStyle(
+                    fontFamily: _doc.v('_cvFont') == 'Serif'
+                        ? 'serif'
+                        : 'JiggoSans',
+                    fontFamilyFallback: const ['JiggoBengali'],
                     color: _doc.design == 'Modern'
                         ? const Color(0xff4355c8)
                         : Colors.black,
                     fontWeight: FontWeight.bold,
-                    fontSize: 18,
+                    fontSize: _doc.design == 'Minimal' ? 15 : 18,
                   ),
                   listBullet: const TextStyle(color: Colors.black),
                 ),
@@ -2043,10 +3561,26 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
           }),
         ),
       if (_doc.type == 'CV / Resume')
-        TextButton.icon(
-          onPressed: _busy ? null : _generate,
-          icon: const Icon(Icons.auto_awesome),
-          label: Text(context.tr('Improve wording with AI')),
+        Card(
+          child: ExpansionTile(
+            title: Text(context.tr('AI CV Review')),
+            childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.tonalIcon(
+                  onPressed: _busy ? null : _reviewCv,
+                  icon: const Icon(Icons.rate_review_outlined),
+                  label: Text(context.tr('Review my CV')),
+                ),
+              ),
+              if (_cvReviewText != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: MarkdownBody(data: _cvReviewText!, selectable: true),
+                ),
+            ],
+          ),
         ),
       if (_doc.aiGenerated)
         AiReportButton(source: 'document', content: _preview.text),
@@ -2061,11 +3595,53 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
             icon: const Icon(Icons.library_add_outlined),
             label: Text(context.tr('Save to Library')),
           ),
-          OutlinedButton.icon(
-            onPressed: _busy ? null : () => _deliver('download'),
-            icon: const Icon(Icons.download),
-            label: Text(context.tr('Download PDF')),
-          ),
+
+          if (_isWordDocument)
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _downloadWord,
+              icon: const Icon(Icons.description_outlined),
+              label: Text(context.tr('Download Word')),
+            ),
+          if (_doc.type == 'Job Application')
+            OutlinedButton.icon(
+              onPressed: _busy
+                  ? null
+                  : () async {
+                      setState(() => _busy = true);
+                      try {
+                        final bytes = await PdfExportService.buildDocument(
+                          title: _doc.title,
+                          content: _documentOutput,
+                        );
+                        if (!mounted || !_active) return;
+                        await showDialog<void>(
+                          context: context,
+                          builder: (_) => Dialog(
+                            child: SizedBox(
+                              width: 720,
+                              height: 680,
+                              child: PdfPreview(
+                                build: (_) => bytes,
+                                allowPrinting: false,
+                                allowSharing: false,
+                                canChangeOrientation: false,
+                                canChangePageFormat: false,
+                              ),
+                            ),
+                          ),
+                        );
+                      } catch (_) {
+                        if (_active)
+                          setState(
+                            () => _notice = 'Unable to open PDF preview.',
+                          );
+                      } finally {
+                        if (mounted) setState(() => _busy = false);
+                      }
+                    },
+              icon: const Icon(Icons.preview_outlined),
+              label: Text(context.tr('Final PDF Preview')),
+            ),
           OutlinedButton.icon(
             onPressed: _busy ? null : () => _deliver('share'),
             icon: const Icon(Icons.share),
@@ -2087,6 +3663,16 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
     _backPending = true;
     try {
       FocusManager.instance.primaryFocus?.unfocus();
+      if (_returnToReviewFrom != null) {
+        setState(() {
+          _returnToReviewFrom = null;
+          _doc.step = 2;
+          _form = GlobalKey<FormState>();
+        });
+        _top();
+        _persist();
+        return;
+      }
       if (!_loading && !_loadError && _doc.step > 0) {
         setState(() {
           _doc.step--;
@@ -2133,13 +3719,8 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
   @override
   Widget build(BuildContext context) {
     final step = _doc.step;
-    final cvReview =
-        !_loading &&
-        !_loadError &&
-        !_quick &&
-        _doc.type == 'CV / Resume' &&
-        step == 2 &&
-        _active;
+    final isCv = _doc.type == 'CV / Resume';
+    final documentWizard = !_loading && !_loadError && !_quick && _active;
     if (!_loading && !_loadError && !_active) {
       return Scaffold(
         appBar: AppBar(title: Text(context.tr(widget.documentType))),
@@ -2150,7 +3731,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
         ),
       );
     }
-    return PopScope(
+    final scaffold = PopScope(
       canPop: _leavingForm,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) _back();
@@ -2158,7 +3739,10 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
       child: Scaffold(
         appBar: AppBar(
           leading: BackButton(onPressed: _busy ? null : _back),
-          title: Text(context.tr(widget.documentType)),
+          title: Text(
+            context.tr(isCv ? 'Create your CV' : widget.documentType),
+          ),
+          centerTitle: isCv,
           actions: [
             if (!_loading && !_loadError)
               PopupMenuButton<String>(
@@ -2174,31 +3758,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
               ),
           ],
         ),
-        bottomNavigationBar: cvReview
-            ? SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
-                  child: Row(
-                    children: [
-                      OutlinedButton(
-                        onPressed: _busy ? null : _back,
-                        child: Text(context.tr('Back')),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: FilledButton.icon(
-                          key: const ValueKey('guided-next'),
-                          onPressed: _busy ? null : _next,
-                          icon: const Icon(Icons.visibility_outlined),
-                          label: Text(context.tr('Preview document')),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            : null,
+        bottomNavigationBar: documentWizard ? _wizardNavigation() : null,
         body: SafeArea(
           child: _loading
               ? const Center(child: CircularProgressIndicator())
@@ -2224,7 +3784,9 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                     controller: _scroll,
                     padding: const EdgeInsets.all(20),
                     children: [
-                      if (!_quick) ...[
+                      if (documentWizard)
+                        _wizardProgress()
+                      else if (!_quick) ...[
                         Text(
                           context.tr('Step {number} of 4', {
                             'number': step + 1,
@@ -2239,19 +3801,18 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                             [
                               'Basic details',
                               'More details',
-                              cvReview ? 'Finish your CV' : 'Review details',
+                              'Review details',
                               'Preview',
                             ][step],
                           ),
                           style: Theme.of(context).textTheme.headlineSmall,
                         ),
                         const SizedBox(height: 8),
-                        if (!cvReview)
-                          Text(
-                            context.tr(
-                              'Your form is kept on this device for this account. You can return later.',
-                            ),
+                        Text(
+                          context.tr(
+                            'Your form is kept on this device for this account. You can return later.',
                           ),
+                        ),
                         const SizedBox(height: 20),
                       ],
                       if (_busy && !_waitingForUser)
@@ -2268,7 +3829,7 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                       else
                         ..._stepContent(),
                       const SizedBox(height: 20),
-                      if (!cvReview)
+                      if (!documentWizard)
                         Wrap(
                           spacing: 8,
                           runSpacing: 8,
@@ -2302,6 +3863,37 @@ class _GuidedDocumentScreenState extends State<GuidedDocumentScreen>
                 ),
         ),
       ),
+    );
+
+    final theme = Theme.of(context);
+    final colors = ColorScheme.fromSeed(
+      seedColor: const Color(0xff5134cc),
+      brightness: theme.brightness,
+    );
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: BorderSide(color: colors.outlineVariant),
+    );
+    return Theme(
+      data: theme.copyWith(
+        colorScheme: colors,
+        scaffoldBackgroundColor: colors.surface,
+        appBarTheme: theme.appBarTheme.copyWith(
+          backgroundColor: colors.surface,
+          foregroundColor: colors.onSurface,
+        ),
+        inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+          filled: true,
+          fillColor: colors.surface,
+          border: border,
+          enabledBorder: border,
+          focusedBorder: border.copyWith(
+            borderSide: BorderSide(color: colors.primary),
+          ),
+        ),
+        cardTheme: theme.cardTheme.copyWith(color: colors.surfaceContainerLow),
+      ),
+      child: scaffold,
     );
   }
 }

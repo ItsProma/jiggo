@@ -19,7 +19,7 @@ void main() {
       doc.values['cvHobbies'] = 'Reading';
       await store.write('A', doc.type, jsonEncode(doc.toJson()));
       await boot(t, doc.type, store);
-      expect(find.text('Finish your CV'), findsOneWidget);
+      expect(find.text('Skills & Extras'), findsOneWidget);
       expect(
         find.text('Use a simple career objective').hitTestable(),
         findsNothing,
@@ -31,7 +31,13 @@ void main() {
       await tap(t, find.byKey(const ValueKey('select-skills-Microsoft Excel')));
       await tap(t, find.byKey(const ValueKey('select-languages-Swedish')));
       await tap(t, find.byKey(const ValueKey('cv-extra-details')));
-      expect(find.byKey(const ValueKey('optional-cvHobbies')), findsOneWidget);
+      expect(
+        find.ancestor(
+          of: find.text('Include Hobbies'),
+          matching: find.byType(CheckboxListTile),
+        ),
+        findsOneWidget,
+      );
       await tap(t, find.byKey(const ValueKey('guided-next')));
       expect(t.takeException(), isNull);
       await t.pumpWidget(const SizedBox.shrink());

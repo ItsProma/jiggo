@@ -75,6 +75,22 @@ class BanglaPdfPaginator {
         em: const TextStyle(fontStyle: FontStyle.italic),
       );
 
+  static MarkdownStyleSheet _styleFor(String family) {
+    final base = documentStyle;
+    TextStyle? withFamily(TextStyle? style) => style?.copyWith(
+      fontFamily: family,
+      fontFamilyFallback: const ['JiggoBengali'],
+    );
+    return base.copyWith(
+      p: withFamily(base.p),
+      h1: withFamily(base.h1),
+      h2: withFamily(base.h2),
+      listBullet: withFamily(base.listBullet),
+      tableHead: withFamily(base.tableHead),
+      tableBody: withFamily(base.tableBody),
+    );
+  }
+
   static List<String> splitMarkdownBlocks(String content) {
     final blocks = <String>[];
     final current = <String>[];
@@ -101,19 +117,21 @@ class BanglaPdfPaginator {
     String content,
     bool modern, {
     bool traditional = false,
+    String fontFamily = 'JiggoSans',
   }) {
+    final style = _styleFor(fontFamily);
     return MarkdownBody(
       data: content,
       builders: traditional ? {'h2': CvSectionHeading()} : const {},
       selectable: false,
       imageBuilder: (uri, title, alt) => Text(alt ?? ''),
       styleSheet: modern
-          ? documentStyle.copyWith(
-              h1: documentStyle.h1?.copyWith(color: const Color(0xff4355c8)),
-              h2: documentStyle.h2?.copyWith(color: const Color(0xff4355c8)),
+          ? style.copyWith(
+              h1: style.h1?.copyWith(color: const Color(0xff4355c8)),
+              h2: style.h2?.copyWith(color: const Color(0xff4355c8)),
               h2Padding: const EdgeInsets.only(top: 8, bottom: 6),
             )
-          : documentStyle,
+          : style,
     );
   }
 
@@ -121,6 +139,7 @@ class BanglaPdfPaginator {
     List<String> blocks,
     bool modern, {
     bool traditional = false,
+    String fontFamily = 'JiggoSans',
   }) {
     return Theme(
       data: ThemeData.light().copyWith(
@@ -138,7 +157,12 @@ class BanglaPdfPaginator {
             children: [
               for (var i = 0; i < blocks.length; i++) ...[
                 if (i > 0) const SizedBox(height: blockSpacing),
-                _markdownBlock(blocks[i], modern, traditional: traditional),
+                _markdownBlock(
+                  blocks[i],
+                  modern,
+                  traditional: traditional,
+                  fontFamily: fontFamily,
+                ),
               ],
             ],
           ),
@@ -151,10 +175,16 @@ class BanglaPdfPaginator {
     List<String> blocks,
     bool modern, {
     bool traditional = false,
+    String fontFamily = 'JiggoSans',
   }) async {
     if (blocks.isEmpty) return 0;
     return _measureWidget(
-      _buildContent(blocks, modern, traditional: traditional),
+      _buildContent(
+        blocks,
+        modern,
+        traditional: traditional,
+        fontFamily: fontFamily,
+      ),
     );
   }
 
@@ -191,6 +221,7 @@ class BanglaPdfPaginator {
     bool modern, {
     Widget? header,
     bool traditional = false,
+    String fontFamily = 'JiggoSans',
   }) {
     return Material(
       color: Colors.white,
@@ -209,7 +240,12 @@ class BanglaPdfPaginator {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (header != null) ...[header, const SizedBox(height: 20)],
-                  _buildContent(blocks, modern, traditional: traditional),
+                  _buildContent(
+                    blocks,
+                    modern,
+                    traditional: traditional,
+                    fontFamily: fontFamily,
+                  ),
                 ],
               ),
             ),
@@ -224,6 +260,7 @@ class BanglaPdfPaginator {
     bool modern = false,
     Widget? firstPageHeader,
     bool traditional = false,
+    String fontFamily = 'JiggoSans',
   }) async {
     final headerHeight = firstPageHeader == null
         ? 0
@@ -244,6 +281,7 @@ class BanglaPdfPaginator {
           modern,
           header: pages.isEmpty ? firstPageHeader : null,
           traditional: traditional,
+          fontFamily: fontFamily,
         ),
         pixelRatio: 2,
         targetSize: const Size(pageWidth * 2, pageHeight * 2),
@@ -264,6 +302,7 @@ class BanglaPdfPaginator {
         candidate,
         modern,
         traditional: traditional,
+        fontFamily: fontFamily,
       );
 
       final available = pageContentHeight - (pages.isEmpty ? headerHeight : 0);
@@ -280,6 +319,7 @@ class BanglaPdfPaginator {
         [block],
         modern,
         traditional: traditional,
+        fontFamily: fontFamily,
       );
 
       if (blockHeight >
@@ -320,6 +360,7 @@ class BanglaPdfPaginator {
             modern,
             header: firstPageHeader,
             traditional: traditional,
+            fontFamily: fontFamily,
           ),
           pixelRatio: 2,
           targetSize: const Size(pageWidth * 2, pageHeight * 2),

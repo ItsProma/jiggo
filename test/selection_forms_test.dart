@@ -25,18 +25,18 @@ void main() {
       final store = MemoryGuidedDrafts();
       final gateway = Gateway();
       await boot(t, 'CV / Resume', store, gateway: gateway);
-      expect(
-        t
-            .widget<FilterChip>(
-              find.byKey(const ValueKey('select-mode-Student')),
-            )
-            .selected,
-        isFalse,
-      );
-      await pick(t, 'mode', 'Student');
+      expect(find.byKey(const ValueKey('select-mode-Student')), findsNothing);
       await enter(t, 'name', 'Actual Name');
       await enter(t, 'email', 'a@example.com');
       await next(t);
+      expect(find.text('Education & Experience'), findsOneWidget);
+      expect(
+        t.widget<FilterChip>(
+          find.byKey(const ValueKey('select-mode-Student')),
+        ).selected,
+        isFalse,
+      );
+      await pick(t, 'mode', 'Student');
       await tap(t, find.text('Add education'));
       await tap(t, find.text('HSC'));
       await t.enterText(
@@ -49,7 +49,7 @@ void main() {
       await pick(t, 'skills', 'Microsoft Word');
       await next(t);
       expect(gateway.calls, 0);
-      expect(find.text('Preview'), findsOneWidget);
+      expect(find.text('Design & Preview'), findsOneWidget);
       await t.pumpWidget(const SizedBox.shrink());
       await t.pumpAndSettle();
       final d = GuidedDocument.decode(
